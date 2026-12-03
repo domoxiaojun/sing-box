@@ -72,12 +72,13 @@ type InboundContext struct {
 
 	// sniffer
 
-	Protocol     string
-	Domain       string
-	Client       string
-	SniffContext any
-	SnifferNames []string
-	SniffError   error
+	Protocol        string
+	Domain          string
+	DNSMappedDomain string // Domain supplied by the router DNS cache, not a directly observed request.
+	Client          string
+	SniffContext    any
+	SnifferNames    []string
+	SniffError      error
 
 	// cache
 
@@ -86,6 +87,7 @@ type InboundContext struct {
 	LastInbound               string
 	OriginDestination         M.Socksaddr
 	RouteOriginalDestination  M.Socksaddr
+	RequestedDestination      M.Socksaddr // Destination as first presented to routing, before overrides or FakeIP translation.
 	UDPDisableDomainUnmapping bool
 	UDPConnect                bool
 	UDPTimeout                time.Duration

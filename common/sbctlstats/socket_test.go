@@ -80,7 +80,10 @@ func TestInProcessActiveConnectionsAndRates(t *testing.T) {
 	}
 
 	// Baseline rate sample
-	_ = s.Query(Request{Action: "counters"})
+	first := s.Query(Request{Action: "counters"})
+	if first.Counters.RateValid || first.Targets.RateWindowMs != 0 {
+		t.Fatal("first observation cannot measure a rate")
+	}
 
 	client, server := net.Pipe()
 	defer client.Close()
@@ -107,7 +110,7 @@ func TestInProcessActiveConnectionsAndRates(t *testing.T) {
 
 	time.Sleep(220 * time.Millisecond)
 	snap := s.Query(Request{Action: "counters"})
-	if snap.Counters == nil || snap.Counters.ActiveConnections != 1 || snap.Counters.UploadBps <= 0 {
+	if snap.Counters == nil || !snap.Counters.RateValid || snap.Counters.ActiveConnections != 1 || snap.Counters.UploadBps <= 0 {
 		t.Fatalf("expected active connection and positive upload rate, got %+v", snap.Counters)
 	}
 	if len(snap.ActiveConnections) != 1 || snap.ActiveConnections[0].Domain != "video.example.com" || snap.ActiveConnections[0].ClosedAt != "" {
@@ -142,4 +145,23 @@ func query(t *testing.T, path string, req request) response {
 		t.Fatal(err)
 	}
 	return result
+}
+
+func TestRateWindowSeparatesBaselineIdleAndExpired(t *testing.T) {
+	s := New(trafficcontrol.NewManager(), Options{})
+	at := time.Now()
+	total := pair{up: 2048}
+	group := map[string]pair{"in": total}
+	sample := func(offset time.Duration, valid bool) {
+		t.Helper()
+		rate, in, _ := s.sampleRates(at.Add(offset), total, group, nil)
+		if s.curRateValid != valid || rate != (pair{}) || counterItems(group, in)[0].RateValid != valid {
+			t.Fatalf("window=%s valid=%v total=%v groups=%v", offset, s.curRateValid, rate, in)
+		}
+	}
+	sample(0, false)
+	sample(minRateWindow, true)
+	sample(minRateWindow+time.Millisecond, true)
+	sample(time.Minute, false)
+	sample(time.Minute+time.Second, true)
 }

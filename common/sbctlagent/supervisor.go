@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +35,7 @@ type BoxInstance interface {
 type InstanceFactory func(rawJSON []byte) (BoxInstance, context.CancelFunc, error)
 
 type SupervisorConfig struct {
+	TrafficInterface string
 	ControlURL       string
 	NodeID           string
 	AgentToken       string
@@ -57,13 +60,15 @@ type LiveRateItem struct {
 }
 
 type LivePayload struct {
-	SampledAt         string              `json:"sampled_at"`
-	UploadBps         int64               `json:"upload_bps"`
-	DownloadBps       int64               `json:"download_bps"`
-	ActiveConnections int                 `json:"active_connections"`
-	Inbounds          []LiveRateItem      `json:"inbounds,omitempty"`
-	Outbounds         []LiveRateItem      `json:"outbounds,omitempty"`
-	ActiveItems       []TrafficConnection `json:"active_items,omitempty"`
+	RateValid         bool                    `json:"rate_valid"`
+	Targets           *sbctlstats.LiveTargets `json:"targets,omitempty"`
+	SampledAt         string                  `json:"sampled_at"`
+	UploadBps         int64                   `json:"upload_bps"`
+	DownloadBps       int64                   `json:"download_bps"`
+	ActiveConnections int                     `json:"active_connections"`
+	Inbounds          []LiveRateItem          `json:"inbounds,omitempty"`
+	Outbounds         []LiveRateItem          `json:"outbounds,omitempty"`
+	ActiveItems       []TrafficConnection     `json:"active_items,omitempty"`
 }
 
 type Supervisor struct {
@@ -74,9 +79,12 @@ type Supervisor struct {
 	buildID    string
 	httpClient *http.Client
 
-	rpcMu  sync.Mutex
-	state  nodeStateDisk
-	ledger *DurableLedger
+	rpcMu             sync.Mutex
+	stateWritePending bool
+	pendingChange     *nodeChange
+	state             nodeStateDisk
+	ledger            *DurableLedger
+	minutes           *minuteSpool
 
 	instMu     sync.RWMutex
 	instance   BoxInstance
@@ -88,7 +96,6 @@ type Supervisor struct {
 	registerMu sync.Mutex
 	credMu     sync.RWMutex
 	agentToken string
-	ackedConn  int64
 }
 
 func computeExecutableHash() string {
@@ -128,8 +135,15 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 		agentToken: strings.TrimSpace(cfg.AgentToken),
 		httpClient: &http.Client{Timeout: 35 * time.Second},
 	}
+	if err := s.recoverOnStartup(); err != nil {
+		return nil, err
+	}
 	if raw, err := os.ReadFile(s.statePath()); err == nil {
-		_ = json.Unmarshal(raw, &s.state)
+		if err := json.Unmarshal(raw, &s.state); err != nil {
+			return nil, fmt.Errorf("read node state: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 	if s.state.Revoked == nil {
 		s.state.Revoked = map[string]bool{}
@@ -142,7 +156,9 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 	}
 	if raw, err := os.ReadFile(s.agentCredPath()); err == nil {
 		var saved agentCredDisk
-		if json.Unmarshal(raw, &saved) == nil {
+		if err := json.Unmarshal(raw, &saved); err != nil {
+			return nil, fmt.Errorf("read agent credentials: %w", err)
+		} else {
 			if s.agentToken == "" && saved.ControlURL == cfg.ControlURL && (s.cfg.NodeID == "" || saved.NodeID == s.cfg.NodeID) {
 				s.agentToken = saved.AgentToken
 			}
@@ -150,6 +166,8 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 				s.cfg.NodeID = saved.NodeID
 			}
 		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 	if s.cfg.NodeID == "" {
 		s.cfg.NodeID = s.state.NodeID
@@ -162,6 +180,10 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 		return nil, err
 	}
 	s.ledger = ledger
+	s.minutes, err = openMinutes(cfg.StateDir, time.Now())
+	if err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -181,7 +203,12 @@ func (s *Supervisor) containerLabel() string {
 }
 
 func (s *Supervisor) saveStateLocked() error {
-	return atomicWriteFile(s.statePath(), canonicalBytes(s.state), 0600)
+	err := atomicWriteFile(s.statePath(), canonicalBytes(s.state), 0600)
+	s.stateWritePending = err != nil
+	if err != nil {
+		return rpcFail("IO_ERROR", "保存节点状态失败: "+err.Error())
+	}
+	return nil
 }
 
 func (s *Supervisor) readDiskConfig() ([]byte, M, error) {
@@ -290,9 +317,27 @@ func (s *Supervisor) StartInitial() error {
 	if err != nil {
 		return err
 	}
-	inst, cancel, createErr := s.cfg.Factory(raw)
-	if createErr != nil {
-		return createErr
+	s.rpcMu.Lock()
+	defer s.rpcMu.Unlock()
+	if err := s.startRuntime(raw); err != nil {
+		return err
+	}
+	s.refreshObservationLocked(cfg)
+	if err := s.saveStateLocked(); err != nil {
+		s.closeRuntime()
+		return err
+	}
+	if err := s.flushStatsLocked(false); err != nil {
+		s.closeRuntime()
+		return err
+	}
+	return nil
+}
+
+func (s *Supervisor) startRuntime(raw []byte) error {
+	inst, cancel, err := s.cfg.Factory(raw)
+	if err != nil {
+		return err
 	}
 	started := nowUTC()
 	epoch := s.containerLabel() + "@" + started
@@ -300,29 +345,15 @@ func (s *Supervisor) StartInitial() error {
 		epoch = st.Epoch()
 	}
 	s.instMu.Lock()
-	s.instance = inst
-	s.instCancel = cancel
-	s.activeRaw = append([]byte(nil), raw...)
-	s.startedAt = started
-	s.epoch = epoch
+	s.instance, s.instCancel, s.activeRaw, s.startedAt, s.epoch = inst, cancel, bytes.Clone(raw), started, epoch
 	s.instMu.Unlock()
-
-	s.rpcMu.Lock()
-	s.refreshObservationLocked(cfg)
-	_ = s.saveStateLocked()
-	_ = s.flushStatsLocked(false)
-	s.rpcMu.Unlock()
 	return nil
 }
 
-func (s *Supervisor) StopInstance() {
-	s.rpcMu.Lock()
-	_ = s.flushStatsLocked(true)
-	s.rpcMu.Unlock()
-
+func (s *Supervisor) closeRuntime() {
 	s.instMu.Lock()
 	inst, cancel := s.instance, s.instCancel
-	s.instance, s.instCancel = nil, nil
+	s.instance, s.instCancel, s.activeRaw, s.startedAt, s.epoch = nil, nil, nil, "", ""
 	s.instMu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -330,6 +361,14 @@ func (s *Supervisor) StopInstance() {
 	if inst != nil {
 		_ = inst.Close()
 	}
+}
+
+func (s *Supervisor) StopInstance() error {
+	s.rpcMu.Lock()
+	defer s.rpcMu.Unlock()
+	err := s.flushStatsLocked(true)
+	s.closeRuntime()
+	return err
 }
 
 func (s *Supervisor) flushStatsLocked(graceful bool) error {
@@ -352,63 +391,59 @@ func (s *Supervisor) flushStatsLocked(graceful bool) error {
 // release bound sockets, starts the new instance, and automatically restores
 // the previous configuration in memory if startup fails.
 func (s *Supervisor) reloadInProcessLocked(newRaw []byte) error {
-	_ = s.flushStatsLocked(true)
-
-	s.instMu.Lock()
-	oldInst, oldCancel := s.instance, s.instCancel
-	oldRaw := append([]byte(nil), s.activeRaw...)
-	s.instance, s.instCancel = nil, nil
-	s.instMu.Unlock()
-
-	if oldCancel != nil {
-		oldCancel()
+	if err := s.flushStatsLocked(true); err != nil {
+		return rpcFail("LEDGER_WRITE_FAILED", err.Error())
 	}
-	if oldInst != nil {
-		_ = oldInst.Close()
+	oldRaw := s.activeRaw
+	s.closeRuntime()
+	if err := s.startRuntime(newRaw); err != nil {
+		if len(oldRaw) == 0 {
+			return rpcFail("PREFLIGHT_FAILED", "候选配置启动失败，当前没有运行实例: "+err.Error())
+		}
+		if restoreErr := s.startRuntime(oldRaw); restoreErr != nil {
+			return rpcFail("ROLLBACK_FAILED", "候选配置和原配置都未能启动，节点已停止服务")
+		}
+		return rpcFail("PREFLIGHT_FAILED", "候选配置启动失败，原实例已用旧配置恢复: "+err.Error())
 	}
+	return nil
+}
 
-	nextInst, nextCancel, err := s.cfg.Factory(newRaw)
+// Pre-stage the file before disturbing live traffic, then commit it after
+// activation. On a commit error restore the last running configuration.
+func (s *Supervisor) activateConfig(raw []byte, activate func() error) error {
+	disk, err := os.ReadFile(s.configPath)
 	if err != nil {
-		if len(oldRaw) > 0 {
-			if recInst, recCancel, recErr := s.cfg.Factory(oldRaw); recErr == nil {
-				started := nowUTC()
-				ep := s.containerLabel() + "@" + started
-				if st := recInst.SBCTLStats(); st != nil {
-					ep = st.Epoch()
-				}
-				s.instMu.Lock()
-				s.instance, s.instCancel, s.activeRaw, s.startedAt, s.epoch = recInst, recCancel, oldRaw, started, ep
-				s.instMu.Unlock()
+		return rpcFail("IO_ERROR", err.Error())
+	}
+	staged, err := stageFile(s.configPath, raw, 0640)
+	if err != nil {
+		return rpcFail("IO_ERROR", err.Error())
+	}
+	defer os.Remove(staged)
+	oldRaw := s.activeRaw
+	if err := activate(); err != nil {
+		return err
+	}
+	if err := commitFile(staged, s.configPath); err != nil {
+		s.closeRuntime()
+		oldDisk, readErr := os.ReadFile(s.configPath)
+		if readErr != nil || !bytes.Equal(oldDisk, disk) {
+			if restoreErr := atomicWriteFile(s.configPath, disk, 0640); restoreErr != nil {
+				return rpcFail("ROLLBACK_FAILED", "配置写入失败且磁盘配置未恢复，节点已停止服务")
 			}
 		}
-		return rpcFail("PREFLIGHT_FAILED", "候选配置启动失败，已自动回滚原运行实例: "+err.Error())
+		if len(oldRaw) > 0 {
+			if err := s.startRuntime(oldRaw); err != nil {
+				return rpcFail("ROLLBACK_FAILED", "配置写入失败且原实例未恢复，节点已停止服务")
+			}
+		}
+		return rpcFail("IO_ERROR", err.Error())
 	}
-
-	started := nowUTC()
-	epoch := s.containerLabel() + "@" + started
-	if st := nextInst.SBCTLStats(); st != nil {
-		epoch = st.Epoch()
-	}
-	s.instMu.Lock()
-	s.instance = nextInst
-	s.instCancel = nextCancel
-	s.activeRaw = append([]byte(nil), newRaw...)
-	s.startedAt = started
-	s.epoch = epoch
-	s.instMu.Unlock()
-
-	_ = s.flushStatsLocked(false)
 	return nil
 }
 
 func (s *Supervisor) applyNewConfigBytes(newRaw []byte) error {
-	if err := s.reloadInProcessLocked(newRaw); err != nil {
-		return err
-	}
-	if err := atomicWriteFile(s.configPath, newRaw, 0640); err != nil {
-		return rpcFail("IO_ERROR", "保存配置文件失败: "+err.Error())
-	}
-	return nil
+	return s.activateConfig(newRaw, func() error { return s.reloadInProcessLocked(newRaw) })
 }
 
 func stripManagedUsers(cfg M, managedTags map[string]bool) M {
@@ -422,87 +457,93 @@ func stripManagedUsers(cfg M, managedTags map[string]bool) M {
 	return cloned
 }
 
-// applyAuthorizationConfigLocked updates inbound users in-memory with zero
-// connection interruption when only managed inbound user lists changed.
-func (s *Supervisor) applyAuthorizationConfigLocked(eps []Endpoint, newRaw []byte) error {
-	s.instMu.RLock()
-	inst := s.instance
-	curRaw := append([]byte(nil), s.activeRaw...)
-	s.instMu.RUnlock()
+// User order has no effect on authentication. Retain duplicate entries when
+// comparing so malformed or ambiguous changes still take the normal apply path.
+func sameInboundUsers(left, right any) bool {
+	sorted := func(raw any) []string {
+		values := sliceVal(raw)
+		keys := make([]string, len(values))
+		for i, v := range values {
+			keys[i] = string(canonicalBytes(v))
+		}
+		slices.Sort(keys)
+		return keys
+	}
+	return slices.Equal(sorted(left), sorted(right))
+}
 
-	if inst != nil && inst.Inbound() != nil && len(curRaw) > 0 {
-		curCfg, err1 := decodeObject(curRaw)
-		nextCfg, err2 := decodeObject(newRaw)
-		if err1 == nil && err2 == nil {
-			managedTags := map[string]bool{}
-			for _, ep := range eps {
-				managedTags[ep.Tag] = true
-			}
-			if digestValue(stripManagedUsers(curCfg, managedTags)) == digestValue(stripManagedUsers(nextCfg, managedTags)) {
-				canHotUpdate := true
-				for _, ep := range eps {
-					inb, ok := inst.Inbound().Get(ep.Tag)
-					if !ok {
-						canHotUpdate = false
-						break
-					}
-					switch ep.Protocol {
-					case "anytls":
-						if _, ok := inb.(adapter.ManagedAnyTLSInbound); !ok {
-							canHotUpdate = false
-						}
-					case "tuic":
-						if _, ok := inb.(adapter.ManagedTUICInbound); !ok {
-							canHotUpdate = false
-						}
-					default:
-						canHotUpdate = false
-					}
+func (s *Supervisor) applyAuthorizationConfigLocked(eps []Endpoint, newRaw []byte) error {
+	inst, curRaw := s.instance, s.activeRaw // Caller owns rpcMu for the whole transition.
+	if inst == nil || inst.Inbound() == nil {
+		return s.applyNewConfigBytes(newRaw)
+	}
+	cur, err := decodeObject(curRaw)
+	if err != nil {
+		return err
+	}
+	next, err := decodeObject(newRaw)
+	if err != nil {
+		return err
+	}
+	tags := make(map[string]bool, len(eps))
+	for _, ep := range eps {
+		tags[ep.Tag] = true
+	}
+	if digestValue(stripManagedUsers(cur, tags)) != digestValue(stripManagedUsers(next, tags)) {
+		return s.applyNewConfigBytes(newRaw)
+	}
+	type update struct {
+		inbound adapter.ManagedAnyTLSInbound
+		users   []option.AnyTLSUser
+	}
+	var updates []update
+	for _, ep := range eps {
+		from, to := findInboundByTag(cur, ep.Tag), findInboundByTag(next, ep.Tag)
+		if sameInboundUsers(from["users"], to["users"]) {
+			continue
+		}
+		inb, _ := inst.Inbound().Get(ep.Tag)
+		anytls, ok := inb.(adapter.ManagedAnyTLSInbound)
+		if ep.Protocol != "anytls" || !ok {
+			return s.applyNewConfigBytes(newRaw)
+		}
+		var users []option.AnyTLSUser
+		for _, raw := range sliceVal(to["users"]) {
+			u := mapVal(raw)
+			users = append(users, option.AnyTLSUser{Name: strVal(u["name"]), Password: strVal(u["password"])})
+		}
+		updates = append(updates, update{anytls, users})
+	}
+	return s.activateConfig(newRaw, func() error {
+		for _, change := range updates {
+			if err := change.inbound.UpdateSBCTLUsers(change.users); err != nil {
+				// A preceding inbound may already be using the new list.
+				s.closeRuntime()
+				if restoreErr := s.startRuntime(curRaw); restoreErr != nil {
+					return rpcFail("ROLLBACK_FAILED", "更新入口用户失败且原实例未恢复，节点已停止服务")
 				}
-				if canHotUpdate {
-					for _, ep := range eps {
-						inObj := findInboundByTag(nextCfg, ep.Tag)
-						inb, _ := inst.Inbound().Get(ep.Tag)
-						switch ep.Protocol {
-						case "anytls":
-							var users []option.AnyTLSUser
-							for _, ru := range sliceVal(inObj["users"]) {
-								u := mapVal(ru)
-								users = append(users, option.AnyTLSUser{Name: strVal(u["name"]), Password: strVal(u["password"])})
-							}
-							if err := inb.(adapter.ManagedAnyTLSInbound).UpdateSBCTLUsers(users); err != nil {
-								return rpcFail("APPLY_FAILED", err.Error())
-							}
-						case "tuic":
-							var users []option.TUICUser
-							for _, ru := range sliceVal(inObj["users"]) {
-								u := mapVal(ru)
-								users = append(users, option.TUICUser{Name: strVal(u["name"]), UUID: strVal(u["uuid"]), Password: strVal(u["password"])})
-							}
-							if err := inb.(adapter.ManagedTUICInbound).UpdateSBCTLUsers(users); err != nil {
-								return rpcFail("APPLY_FAILED", err.Error())
-							}
-						}
-					}
-					if err := atomicWriteFile(s.configPath, newRaw, 0640); err != nil {
-						return rpcFail("IO_ERROR", err.Error())
-					}
-					s.instMu.Lock()
-					s.activeRaw = append([]byte(nil), newRaw...)
-					s.instMu.Unlock()
-					_ = s.flushStatsLocked(false)
-					return nil
-				}
+				return rpcFail("APPLY_FAILED", err.Error())
 			}
 		}
-	}
-	return s.applyNewConfigBytes(newRaw)
+		s.instMu.Lock()
+		s.activeRaw = bytes.Clone(newRaw)
+		s.instMu.Unlock()
+		return nil
+	})
 }
 
 func (s *Supervisor) handleStatsRPC(body M) (M, error) {
 	s.rpcMu.Lock()
-	_ = s.flushStatsLocked(false)
+	if err := s.finishPending(); err != nil {
+		s.rpcMu.Unlock()
+		return nil, err
+	}
+	runningStats := s.instance != nil && s.instance.SBCTLStats() != nil
+	err := s.flushStatsLocked(false)
 	s.rpcMu.Unlock()
+	if err != nil {
+		return nil, rpcFail("LEDGER_WRITE_FAILED", err.Error())
+	}
 
 	if len(body) == 0 {
 		snap, ok := s.ledger.Snapshot()
@@ -516,7 +557,7 @@ func (s *Supervisor) handleStatsRPC(body M) (M, error) {
 	switch action {
 	case "inspect":
 		return M{
-			"ready":          true,
+			"ready":          runningStats,
 			"version":        s.version,
 			"schema_version": sbctlstats.SchemaVersion,
 			"node_id":        s.nodeID(),
@@ -572,7 +613,7 @@ func (s *Supervisor) ensureRegistered(ctx context.Context) error {
 		"registration_code": s.cfg.RegistrationCode,
 		"public_key":        pubKey,
 		"version":           s.version,
-		"capabilities":      M{"embedded": true, "hot_reload": true, "hot_users": true, "live_telemetry": true, "stats": true},
+		"capabilities":      M{"embedded": true, "hot_reload": true, "hot_users": false, "hot_users_anytls": true, "hot_users_tuic": false, "live_telemetry": true, "stats": true},
 	}, 15*time.Second)
 	if err != nil {
 		return err
@@ -627,8 +668,21 @@ func (s *Supervisor) requestJSON(ctx context.Context, method, path, tok string, 
 }
 
 func (s *Supervisor) BuildTelemetryPayload() (M, bool) {
+	payload, err := s.buildTelemetryPayload()
+	return payload, err == nil && payload != nil
+}
+
+func (s *Supervisor) buildTelemetryPayload() (M, error) {
 	s.rpcMu.Lock()
-	_ = s.flushStatsLocked(false)
+	if err := s.finishPending(); err != nil {
+		s.rpcMu.Unlock()
+		return nil, err
+	}
+	if err := s.flushStatsLocked(false); err != nil {
+		s.rpcMu.Unlock()
+		return nil, rpcFail("LEDGER_WRITE_FAILED", err.Error())
+	}
+
 	raw, cfg, cfgErr := s.readDiskConfig()
 	if cfgErr == nil {
 		s.refreshObservationLocked(cfg)
@@ -644,12 +698,9 @@ func (s *Supervisor) BuildTelemetryPayload() (M, bool) {
 
 	snap, ok := s.ledger.Snapshot()
 	if !ok {
-		return nil, false
+		return nil, nil
 	}
-	s.credMu.RLock()
-	after := s.ackedConn
-	s.credMu.RUnlock()
-	conns, nextSeq, connGap, connMore := s.ledger.ConnectionPage(after, 128)
+	after, conns, nextSeq, connGap, connMore := s.ledger.pendingConnectionPage(128)
 	if conns == nil {
 		conns = []TrafficConnection{}
 	}
@@ -661,21 +712,30 @@ func (s *Supervisor) BuildTelemetryPayload() (M, bool) {
 	if inst != nil && inst.SBCTLStats() != nil {
 		q := inst.SBCTLStats().Query(sbctlstats.Request{Action: "counters"})
 		live.SampledAt = q.SampledAt
+		live.Targets = q.Targets
 		if q.Counters != nil {
+			live.RateValid = q.Counters.RateValid
 			live.UploadBps = q.Counters.UploadBps
 			live.DownloadBps = q.Counters.DownloadBps
 			live.ActiveConnections = q.Counters.ActiveConnections
 		}
 		for _, in := range q.Inbounds {
+			if !in.RateValid {
+				continue
+			}
 			live.Inbounds = append(live.Inbounds, LiveRateItem{Tag: in.Tag, UploadBps: in.UploadBps, DownloadBps: in.DownloadBps})
 		}
 		for _, out := range q.Outbounds {
+			if !out.RateValid {
+				continue
+			}
 			live.Outbounds = append(live.Outbounds, LiveRateItem{Tag: out.Tag, UploadBps: out.UploadBps, DownloadBps: out.DownloadBps})
 		}
 		for _, ac := range q.ActiveConnections {
 			live.ActiveItems = append(live.ActiveItems, TrafficConnection{
 				ID: ac.ID, InboundID: inboundIDMap[ac.Inbound], Inbound: ac.Inbound, InboundType: ac.InboundType,
 				Network: ac.Network, Domain: ac.Domain, Destination: ac.Destination, Source: ac.Source,
+				RequestedDestination: ac.RequestedDestination, DestinationIP: ac.DestinationIP, DestinationPort: ac.DestinationPort, DomainSource: ac.DomainSource,
 				Outbound: ac.Outbound, OutboundType: ac.OutboundType, Chain: ac.Chain, Rule: ac.Rule,
 				Upload: strconv.FormatInt(ac.UploadBytes, 10), Download: strconv.FormatInt(ac.DownloadBytes, 10),
 				StartedAt: ac.StartedAt,
@@ -687,7 +747,7 @@ func (s *Supervisor) BuildTelemetryPayload() (M, bool) {
 	if cfgErr == nil {
 		cfgHash = sha256Hex(raw)
 	}
-	return M{
+	payload := M{
 		"node_id":          s.nodeID(),
 		"version":          s.version,
 		"engine_build_id":  s.buildID,
@@ -703,15 +763,25 @@ func (s *Supervisor) BuildTelemetryPayload() (M, bool) {
 		"connection_gap":   connGap,
 		"connection_more":  connMore,
 		"live":             live,
-	}, true
+	}
+	if err := s.minutes.offer(time.Now(), payload); err != nil {
+		return nil, rpcFail("LEDGER_WRITE_FAILED", err.Error())
+	}
+	if nic := observedHostInterface(s.cfg.TrafficInterface); nic != nil {
+		payload["host_interface"] = nic
+	}
+	return payload, nil
 }
 
 func (s *Supervisor) PushTelemetryOnce(ctx context.Context) (time.Duration, error) {
 	if err := s.ensureRegistered(ctx); err != nil {
 		return 5 * time.Second, err
 	}
-	payload, ok := s.BuildTelemetryPayload()
-	if !ok {
+	payload, err := s.buildTelemetryPayload()
+	if err != nil {
+		return 5 * time.Second, err
+	}
+	if payload == nil {
 		return 2 * time.Second, nil
 	}
 	resp, err := s.requestJSON(ctx, http.MethodPost, "/api/v1/agent/telemetry", s.token(), payload, 15*time.Second)
@@ -719,13 +789,14 @@ func (s *Supervisor) PushTelemetryOnce(ctx context.Context) (time.Duration, erro
 		return 5 * time.Second, err
 	}
 	acked := intVal(resp["acked_connection_seq"])
-	if acked > 0 {
-		s.credMu.Lock()
-		if acked > s.ackedConn {
-			s.ackedConn = acked
-		}
-		s.credMu.Unlock()
-		s.ledger.AckConnections(acked)
+	if !boolVal(resp["accepted"]) || acked != intVal(payload["connection_next"]) {
+		return 5 * time.Second, errors.New("controller did not confirm submitted connection page")
+	}
+	if err := s.ledger.AckConnections(acked); err != nil {
+		return 5 * time.Second, rpcFail("LEDGER_WRITE_FAILED", err.Error())
+	}
+	if err := s.minutes.accept(resp, payload); err != nil {
+		return 5 * time.Second, rpcFail("MINUTE_ACK_FAILED", err.Error())
 	}
 	if boolVal(payload["connection_more"]) {
 		return 200 * time.Millisecond, nil
@@ -779,8 +850,8 @@ func (s *Supervisor) PollControlOnce(ctx context.Context, waitSec int) (time.Dur
 		}
 		receiptBody["result"] = res
 	}
-	_, _ = s.requestJSON(ctx, http.MethodPost, "/api/v1/agent/receipt", tok, receiptBody, 15*time.Second)
-	return 0, nil
+	_, err = s.requestJSON(ctx, http.MethodPost, "/api/v1/agent/receipt", tok, receiptBody, 15*time.Second)
+	return 0, err
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -797,11 +868,11 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (s *Supervisor) Run(ctx context.Context) error {
+func (s *Supervisor) Run(ctx context.Context) (err error) {
 	if err := s.StartInitial(); err != nil {
 		return err
 	}
-	defer s.StopInstance()
+	defer func() { err = errors.Join(err, s.StopInstance()) }()
 
 	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
@@ -811,7 +882,36 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	defer signal.Stop(hupCh)
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		timer := time.NewTicker(5 * time.Second)
+		defer timer.Stop()
+		failed := false
+		for {
+			s.instMu.RLock()
+			var c sbctlstats.Counters
+			epoch := ""
+			if inst := s.instance; inst != nil && inst.SBCTLStats() != nil {
+				c = inst.SBCTLStats().InstantCounters()
+				epoch = inst.SBCTLStats().Epoch()
+			}
+			at := time.Now()
+			s.instMu.RUnlock()
+			err := s.minutes.observe(at, epoch, c)
+			if err != nil && !failed {
+				log.Printf("sbctl: persisting minute sample failed: %v", err)
+			} else if err == nil && failed {
+				log.Print("sbctl: minute sampling recovered")
+			}
+			failed = err != nil
+			select {
+			case <-sigCtx.Done():
+				return
+			case <-timer.C:
+			}
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		backoff := time.Second
@@ -835,11 +935,23 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}()
 	go func() {
 		defer wg.Done()
+		var failed bool
 		for {
 			if sigCtx.Err() != nil {
 				return
 			}
-			delay, _ := s.PushTelemetryOnce(sigCtx)
+			delay, pushErr := s.PushTelemetryOnce(sigCtx)
+			if pushErr != nil && !failed && sigCtx.Err() == nil {
+				var fault *RPCFault
+				if errors.As(pushErr, &fault) && fault.Code == "LEDGER_WRITE_FAILED" {
+					log.Printf("sbctl: %s", fault)
+				} else {
+					log.Print("sbctl: telemetry delivery failed; retrying")
+				}
+			} else if pushErr == nil && failed {
+				log.Print("sbctl: telemetry delivery recovered")
+			}
+			failed = pushErr != nil
 			if sleepCtx(sigCtx, delay) {
 				return
 			}
@@ -853,10 +965,19 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			return nil
 		case <-hupCh:
 			s.rpcMu.Lock()
+			if err := s.finishPending(); err != nil {
+				s.rpcMu.Unlock()
+				log.Print("sbctl: reload deferred during configuration recovery")
+				continue
+			}
 			if raw, cfg, err := s.readDiskConfig(); err == nil {
-				if s.reloadInProcessLocked(raw) == nil {
+				if err := s.reloadInProcessLocked(raw); err == nil {
 					s.refreshObservationLocked(cfg)
-					_ = s.saveStateLocked()
+					if err := s.saveStateLocked(); err != nil {
+						log.Printf("sbctl: %s", err)
+					}
+				} else {
+					log.Printf("sbctl: configuration reload failed (running=%t)", s.isRunning())
 				}
 			}
 			s.rpcMu.Unlock()

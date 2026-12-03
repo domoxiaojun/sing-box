@@ -9,8 +9,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -58,36 +60,54 @@ func decodeObject(b []byte) (M, error) {
 }
 
 func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".")
+	staged, err := stageFile(path, data, mode)
 	if err != nil {
 		return err
 	}
-	name := f.Name()
-	defer os.Remove(name)
-	if err := f.Chmod(mode); err != nil {
-		f.Close()
+	defer os.Remove(staged)
+	return commitFile(staged, path)
+}
+
+func stageFile(path string, data []byte, mode os.FileMode) (name string, err error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			os.Remove(f.Name())
+		}
+	}()
+	if err = f.Chmod(mode); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return f.Name(), err
+}
+
+func commitFile(staged, path string) error {
+	if err := os.Rename(staged, path); err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(name, path)
+	defer d.Close()
+	return d.Sync()
 }
 
 func legacyInboundID(protocol, tag string) string {
-	return "inb_legacy_" + sha256Hex([]byte(protocol+":"+tag))[:24]
+	return "inb_legacy_" + sha256Hex([]byte(protocol + ":" + tag))[:24]
 }
 
 type InboundSpec struct {
@@ -140,23 +160,27 @@ type DataQuality struct {
 }
 
 type TrafficConnection struct {
-	Sequence     uint64   `json:"sequence,omitempty"`
-	ID           string   `json:"id"`
-	InboundID    string   `json:"inbound_id,omitempty"`
-	Inbound      string   `json:"inbound,omitempty"`
-	InboundType  string   `json:"inbound_type,omitempty"`
-	Network      string   `json:"network,omitempty"`
-	Domain       string   `json:"domain,omitempty"`
-	Destination  string   `json:"destination,omitempty"`
-	Source       string   `json:"source,omitempty"`
-	Outbound     string   `json:"outbound,omitempty"`
-	OutboundType string   `json:"outbound_type,omitempty"`
-	Chain        []string `json:"chain,omitempty"`
-	Rule         string   `json:"rule,omitempty"`
-	Upload       string   `json:"upload_bytes"`
-	Download     string   `json:"download_bytes"`
-	StartedAt    string   `json:"started_at"`
-	ClosedAt     string   `json:"closed_at,omitempty"`
+	RequestedDestination string   `json:"requested_destination,omitempty"`
+	DestinationIP        string   `json:"destination_ip,omitempty"`
+	DestinationPort      uint16   `json:"destination_port,omitempty"`
+	DomainSource         string   `json:"domain_source,omitempty"`
+	Sequence             uint64   `json:"sequence,omitempty"`
+	ID                   string   `json:"id"`
+	InboundID            string   `json:"inbound_id,omitempty"`
+	Inbound              string   `json:"inbound,omitempty"`
+	InboundType          string   `json:"inbound_type,omitempty"`
+	Network              string   `json:"network,omitempty"`
+	Domain               string   `json:"domain,omitempty"`
+	Destination          string   `json:"destination,omitempty"`
+	Source               string   `json:"source,omitempty"`
+	Outbound             string   `json:"outbound,omitempty"`
+	OutboundType         string   `json:"outbound_type,omitempty"`
+	Chain                []string `json:"chain,omitempty"`
+	Rule                 string   `json:"rule,omitempty"`
+	Upload               string   `json:"upload_bytes"`
+	Download             string   `json:"download_bytes"`
+	StartedAt            string   `json:"started_at"`
+	ClosedAt             string   `json:"closed_at,omitempty"`
 }
 
 type Snapshot struct {
@@ -171,6 +195,7 @@ type Snapshot struct {
 	Inbounds       []LedgerInbound     `json:"inbounds,omitempty"`
 	Outbounds      []LedgerOutbound    `json:"outbounds,omitempty"`
 	LocalUsers     []LedgerLocalUser   `json:"local_users,omitempty"`
+	ManagedUsers   []LedgerLocalUser   `json:"managed_users,omitempty"`
 	Connections    []TrafficConnection `json:"connections,omitempty"`
 	ConnectionSeq  uint64              `json:"connection_sequence,omitempty"`
 	ConnectionFeed bool                `json:"connection_feed,omitempty"`
@@ -205,23 +230,26 @@ type cursorEntry struct {
 }
 
 type ledgerDisk struct {
-	LedgerID      string                 `json:"ledger_id"`
-	NodeID        string                 `json:"node_id"`
-	StartedAt     string                 `json:"started_at"`
-	Seq           int64                  `json:"snapshot_seq"`
-	GapCount      int64                  `json:"gap_count"`
-	Integrity     string                 `json:"integrity_state"`
-	SourceEpoch   string                 `json:"source_epoch"`
-	SampledAt     string                 `json:"sampled_at"`
-	ConfigHash    string                 `json:"config_hash"`
+	Format         int                    `json:"format"`
+	AckedConn      int64                  `json:"acked_connection_seq"`
+	Pending        []queuedConn           `json:"pending_connections,omitempty"`
+	LedgerID       string                 `json:"ledger_id"`
+	NodeID         string                 `json:"node_id"`
+	StartedAt      string                 `json:"started_at"`
+	Seq            int64                  `json:"snapshot_seq"`
+	GapCount       int64                  `json:"gap_count"`
+	Integrity      string                 `json:"integrity_state"`
+	SourceEpoch    string                 `json:"source_epoch"`
+	SampledAt      string                 `json:"sampled_at"`
+	ConfigHash     string                 `json:"config_hash"`
 	TotalInbounds  int                    `json:"total_inbounds"`
 	Epoch          string                 `json:"cursor_epoch"`
 	GracefulClosed bool                   `json:"graceful_closed,omitempty"`
 	StatsConnSeq   uint64                 `json:"stats_conn_seq"`
-	Series        map[string]seriesTotal `json:"series"`
-	Cursors       map[string]cursorEntry `json:"cursors"`
-	ConnNextSeq   int64                  `json:"conn_next_seq"`
-	ConnGap       bool                   `json:"conn_gap"`
+	Series         map[string]seriesTotal `json:"series"`
+	Cursors        map[string]cursorEntry `json:"cursors"`
+	ConnNextSeq    int64                  `json:"conn_next_seq"`
+	ConnGap        bool                   `json:"conn_gap"`
 }
 
 type queuedConn struct {
@@ -232,46 +260,53 @@ type queuedConn struct {
 const maxQueuedConnections = 16384
 
 type DurableLedger struct {
-	mu       sync.Mutex
-	path     string
-	connPath string
-	nodeID   string
-	data     ledgerDisk
-	conns    []queuedConn
+	mu   sync.Mutex
+	path string
+	data ledgerDisk
 }
+
+const ledgerFormat = 2
 
 func OpenLedger(dir, nodeID string) (*DurableLedger, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	l := &DurableLedger{
-		path:     filepath.Join(dir, "ledger.json"),
-		connPath: filepath.Join(dir, "connections.json"),
-		nodeID:   nodeID,
-	}
-	if raw, err := os.ReadFile(l.path); err == nil {
+	l := &DurableLedger{path: filepath.Join(dir, "ledger.json")}
+	legacyPath := filepath.Join(dir, "connections.json")
+	raw, err := os.ReadFile(l.path)
+	switch {
+	case os.IsNotExist(err):
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			return nil, fmt.Errorf("missing ledger for existing connection queue")
+		}
+		l.data = ledgerDisk{Format: ledgerFormat, LedgerID: randomID("ledger"), NodeID: nodeID, StartedAt: nowUTC(), Integrity: "ok"}
+		if err := l.commit(l.data); err != nil {
+			return nil, err
+		}
+	case err != nil:
+		return nil, err
+	default:
 		if err := json.Unmarshal(raw, &l.data); err != nil {
 			return nil, fmt.Errorf("parse ledger: %w", err)
+		}
+		if l.data.LedgerID == "" || l.data.ConnNextSeq < 0 {
+			return nil, fmt.Errorf("invalid ledger identity or cursor")
 		}
 		if l.data.NodeID != "" && nodeID != "" && l.data.NodeID != nodeID {
 			return nil, fmt.Errorf("ledger node_id mismatch: have %s want %s", l.data.NodeID, nodeID)
 		}
-	} else if os.IsNotExist(err) {
-		l.data = ledgerDisk{
-			LedgerID:  randomID("ledger"),
-			NodeID:    nodeID,
-			StartedAt: nowUTC(),
-			Integrity: "ok",
-			Series:    map[string]seriesTotal{},
-			Cursors:   map[string]cursorEntry{},
-		}
-		if nodeID != "" {
-			if err := l.saveLocked(); err != nil {
+		switch l.data.Format {
+		case 0:
+			if err := l.migrateQueue(legacyPath); err != nil {
 				return nil, err
 			}
+		case ledgerFormat:
+			if err := l.data.validateQueue(); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("unsupported ledger format %d", l.data.Format)
 		}
-	} else {
-		return nil, err
 	}
 	if l.data.Series == nil {
 		l.data.Series = map[string]seriesTotal{}
@@ -279,29 +314,83 @@ func OpenLedger(dir, nodeID string) (*DurableLedger, error) {
 	if l.data.Cursors == nil {
 		l.data.Cursors = map[string]cursorEntry{}
 	}
-	if raw, err := os.ReadFile(l.connPath); err == nil {
-		_ = json.Unmarshal(raw, &l.conns)
-	}
 	return l, nil
+}
+
+func (d ledgerDisk) validateQueue() error {
+	if d.AckedConn < 0 || d.AckedConn > d.ConnNextSeq {
+		return fmt.Errorf("invalid confirmed connection sequence")
+	}
+	prev := d.AckedConn
+	for _, e := range d.Pending {
+		if e.Seq <= prev || e.Seq > d.ConnNextSeq || e.Item.ID == "" {
+			return fmt.Errorf("invalid pending connection at sequence %d", e.Seq)
+		}
+		prev = e.Seq
+	}
+	return nil
+}
+
+func (l *DurableLedger) migrateQueue(path string) error {
+	d := l.data
+	raw, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(raw, &d.Pending); err != nil {
+			return fmt.Errorf("parse legacy connection queue: %w", err)
+		}
+		// Old agents removed confirmed entries from the front. Their queue could
+		// reach disk before the ledger's watermark during an interrupted sample.
+		if len(d.Pending) != 0 {
+			d.AckedConn = d.Pending[0].Seq - 1
+			last := d.Pending[len(d.Pending)-1].Seq
+			if last < d.ConnNextSeq {
+				d.ConnGap = true
+			}
+			d.ConnNextSeq = max(d.ConnNextSeq, last)
+		} else {
+			d.AckedConn = d.ConnNextSeq
+		}
+	case os.IsNotExist(err):
+		d.ConnGap = d.ConnGap || d.ConnNextSeq > 0
+	default:
+		return err
+	}
+	if err := d.validateQueue(); err != nil {
+		return err
+	}
+	d.Format = ledgerFormat
+	if err := l.commit(d); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func (l *DurableLedger) BindNodeID(nodeID string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.data.NodeID != "" && l.data.NodeID != nodeID {
+	if l.data.NodeID == nodeID {
+		return nil
+	}
+	if l.data.NodeID != "" {
 		return fmt.Errorf("ledger already bound to %s", l.data.NodeID)
 	}
-	l.nodeID = nodeID
-	l.data.NodeID = nodeID
-	return l.saveLocked()
+	d := l.data
+	d.NodeID = nodeID
+	return l.commit(d)
 }
 
-func (l *DurableLedger) saveLocked() error {
-	return atomicWriteFile(l.path, canonicalBytes(l.data), 0600)
-}
-
-func (l *DurableLedger) saveConnsLocked() error {
-	return atomicWriteFile(l.connPath, canonicalBytes(l.conns), 0600)
+// commit publishes a new in-memory snapshot only after the complete ledger,
+// including the connection queue and its acknowledgement, reaches disk.
+func (l *DurableLedger) commit(d ledgerDisk) error {
+	if err := atomicWriteFile(l.path, canonicalBytes(d), 0600); err != nil {
+		return fmt.Errorf("persist traffic ledger: %w", err)
+	}
+	l.data = d
+	return nil
 }
 
 // IngestStats folds an in-process sbctlstats sample into the durable ledger.
@@ -323,7 +412,7 @@ func (l *DurableLedger) IngestStats(svc *sbctlstats.Service, configHash string, 
 	}
 
 	resp := svc.Query(sbctlstats.Request{
-		Action:        "snapshot",
+		Action:        "ledger_snapshot",
 		RuntimeEpoch:  epoch,
 		AfterSequence: afterSeq,
 		Limit:         256,
@@ -332,14 +421,18 @@ func (l *DurableLedger) IngestStats(svc *sbctlstats.Service, configHash string, 
 		return fmt.Errorf("stats query failed: %s", resp.Error)
 	}
 
-	if l.data.SourceEpoch != "" && l.data.Epoch != "" && l.data.Epoch != epoch {
-		if !l.data.GracefulClosed {
-			l.data.GapCount++
+	d := l.data
+	d.Series = maps.Clone(d.Series)
+	d.Cursors = maps.Clone(d.Cursors)
+	d.Pending = slices.Clip(d.Pending)
+	if d.SourceEpoch != "" && d.Epoch != "" && d.Epoch != epoch {
+		if !d.GracefulClosed {
+			d.GapCount++
 		}
-		l.data.Cursors = map[string]cursorEntry{}
+		d.Cursors = map[string]cursorEntry{}
 	}
-	l.data.Epoch = epoch
-	l.data.GracefulClosed = gracefulFlush
+	d.Epoch = epoch
+	d.GracefulClosed = gracefulFlush
 
 	inMap := map[string]sbctlstats.CounterItem{}
 	for _, it := range resp.Inbounds {
@@ -353,16 +446,20 @@ func (l *DurableLedger) IngestStats(svc *sbctlstats.Service, configHash string, 
 	for _, it := range resp.LocalUsers {
 		userMap[it.Tag] = it
 	}
+	managedUserMap := map[string]sbctlstats.CounterItem{}
+	for _, it := range resp.ManagedUsers {
+		managedUserMap[it.Tag] = it
+	}
 
-	for k, st := range l.data.Series {
+	for k, st := range d.Series {
 		st.Active = false
-		l.data.Series[k] = st
+		d.Series[k] = st
 	}
 
 	inboundIDByTag := map[string]string{}
 	apply := func(scope, key, tag, protocol string, port int, curUp, curDown int64, found bool) {
 		seriesKey := scope + ">>>" + key
-		rec, exists := l.data.Series[seriesKey]
+		rec, exists := d.Series[seriesKey]
 		if !exists {
 			histTag := ""
 			if scope == "inbound" && key == legacyInboundID(protocol, tag) {
@@ -373,7 +470,7 @@ func (l *DurableLedger) IngestStats(svc *sbctlstats.Service, configHash string, 
 				StartedAt: nowUTC(), Active: true, Tag: tag, HistoryTag: histTag,
 			}
 		}
-		cur := l.data.Cursors[seriesKey]
+		cur := d.Cursors[seriesKey]
 		if !found {
 			curUp, curDown = cur.Up, cur.Down
 		} else {
@@ -386,8 +483,8 @@ func (l *DurableLedger) IngestStats(svc *sbctlstats.Service, configHash string, 
 		rec.Port = port
 		rec.Tag = tag
 		rec.Active = true
-		l.data.Series[seriesKey] = rec
-		l.data.Cursors[seriesKey] = cursorEntry{Up: curUp, Down: curDown, Seen: cur.Seen}
+		d.Series[seriesKey] = rec
+		d.Cursors[seriesKey] = cursorEntry{Up: curUp, Down: curDown, Seen: cur.Seen}
 	}
 
 	for _, in := range manifest.Inbounds {
@@ -407,55 +504,59 @@ func (l *DurableLedger) IngestStats(svc *sbctlstats.Service, configHash string, 
 		item, ok := userMap[user]
 		apply("user", user, user, "", 0, item.UploadBytes, item.DownloadBytes, ok)
 	}
+	seenManaged := map[string]bool{}
+	for _, user := range manifest.ManagedUsers {
+		if user == "" || seenManaged[user] {
+			continue
+		}
+		seenManaged[user] = true
+		item, ok := managedUserMap[user]
+		apply("managed_user", user, user, "", 0, item.UploadBytes, item.DownloadBytes, ok)
+	}
 
-	connsChanged := false
 	for {
 		if resp.ConnectionsTruncated {
-			l.data.ConnGap = true
+			d.ConnGap = true
 		}
 		for _, c := range resp.Connections {
-			l.data.ConnNextSeq++
+			d.ConnNextSeq++
 			tc := TrafficConnection{
 				ID: c.ID, InboundID: inboundIDByTag[c.Inbound], Inbound: c.Inbound, InboundType: c.InboundType,
 				Network: c.Network, Domain: c.Domain, Destination: c.Destination, Source: c.Source,
+				RequestedDestination: c.RequestedDestination, DestinationIP: c.DestinationIP, DestinationPort: c.DestinationPort, DomainSource: c.DomainSource,
 				Outbound: c.Outbound, OutboundType: c.OutboundType, Chain: c.Chain, Rule: c.Rule,
 				Upload: strconv.FormatInt(c.UploadBytes, 10), Download: strconv.FormatInt(c.DownloadBytes, 10),
 				StartedAt: c.StartedAt, ClosedAt: c.ClosedAt,
 			}
-			l.conns = append(l.conns, queuedConn{Seq: l.data.ConnNextSeq, Item: tc})
-			connsChanged = true
+			d.Pending = append(d.Pending, queuedConn{Seq: d.ConnNextSeq, Item: tc})
 		}
-		l.data.StatsConnSeq = resp.ConnectionSequence
+		d.StatsConnSeq = resp.ConnectionSequence
 		if !resp.More {
 			break
 		}
 		resp = svc.Query(sbctlstats.Request{
 			Action:        "connections",
 			RuntimeEpoch:  epoch,
-			AfterSequence: l.data.StatsConnSeq,
+			AfterSequence: d.StatsConnSeq,
 			Limit:         256,
 		})
 		if resp.Error != "" {
-			break
+			return fmt.Errorf("read connection page: %s", resp.Error)
 		}
 	}
-	if len(l.conns) > maxQueuedConnections {
-		l.conns = append([]queuedConn(nil), l.conns[len(l.conns)-maxQueuedConnections:]...)
-		l.data.ConnGap = true
-		connsChanged = true
+	if len(d.Pending) > maxQueuedConnections {
+		d.Pending = append([]queuedConn(nil), d.Pending[len(d.Pending)-maxQueuedConnections:]...)
+		d.ConnGap = true
 	}
 
-	l.data.SourceEpoch = epoch
-	l.data.ConfigHash = configHash
-	l.data.SampledAt = nowUTC()
-	l.data.Integrity = "ok"
-	l.data.TotalInbounds = manifest.TotalInbounds
-	l.data.Seq++
+	d.SourceEpoch = epoch
+	d.ConfigHash = configHash
+	d.SampledAt = nowUTC()
+	d.Integrity = "ok"
+	d.TotalInbounds = manifest.TotalInbounds
+	d.Seq++
 
-	if connsChanged {
-		_ = l.saveConnsLocked()
-	}
-	return l.saveLocked()
+	return l.commit(d)
 }
 
 func (l *DurableLedger) Snapshot() (Snapshot, bool) {
@@ -481,6 +582,7 @@ func (l *DurableLedger) Snapshot() (Snapshot, bool) {
 	var inbounds []LedgerInbound
 	var outbounds []LedgerOutbound
 	var localUsers []LedgerLocalUser
+	var managedUsers []LedgerLocalUser
 	for _, k := range keys {
 		r := l.data.Series[k]
 		switch r.Scope {
@@ -501,6 +603,11 @@ func (l *DurableLedger) Snapshot() (Snapshot, bool) {
 			})
 		case "user":
 			localUsers = append(localUsers, LedgerLocalUser{
+				Name: r.Key, Upload: strconv.FormatInt(r.Upload, 10), Download: strconv.FormatInt(r.Download, 10),
+				StartedAt: r.StartedAt, Active: r.Active,
+			})
+		case "managed_user":
+			managedUsers = append(managedUsers, LedgerLocalUser{
 				Name: r.Key, Upload: strconv.FormatInt(r.Upload, 10), Download: strconv.FormatInt(r.Download, 10),
 				StartedAt: r.StartedAt, Active: r.Active,
 			})
@@ -531,6 +638,7 @@ func (l *DurableLedger) Snapshot() (Snapshot, bool) {
 		Inbounds:       inbounds,
 		Outbounds:      outbounds,
 		LocalUsers:     localUsers,
+		ManagedUsers:   managedUsers,
 		ConnectionFeed: true,
 		ConnectionSeq:  uint64(l.data.ConnNextSeq),
 		TotalInbounds:  l.data.TotalInbounds,
@@ -547,18 +655,28 @@ func (l *DurableLedger) Snapshot() (Snapshot, bool) {
 func (l *DurableLedger) ConnectionPage(after int64, limit int) (items []TrafficConnection, next int64, gap bool, more bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.connectionPageLocked(after, limit)
+}
+
+func (l *DurableLedger) pendingConnectionPage(limit int) (after int64, items []TrafficConnection, next int64, gap, more bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	after = l.data.AckedConn
+	items, next, gap, more = l.connectionPageLocked(after, limit)
+	return
+}
+
+func (l *DurableLedger) connectionPageLocked(after int64, limit int) (items []TrafficConnection, next int64, gap, more bool) {
 	if limit <= 0 || limit > 256 {
 		limit = 256
 	}
 	next = after
 	gap = l.data.ConnGap
-	if len(l.conns) > 0 && l.conns[0].Seq > after+1 {
+	if len(l.data.Pending) > 0 && l.data.Pending[0].Seq > after+1 {
 		gap = true
 	}
-	if len(l.conns) == 0 && l.data.ConnNextSeq > after {
-		gap = true
-	}
-	for _, entry := range l.conns {
+
+	for _, entry := range l.data.Pending {
 		if entry.Seq <= after {
 			continue
 		}
@@ -572,21 +690,28 @@ func (l *DurableLedger) ConnectionPage(after int64, limit int) (items []TrafficC
 		items = append(items, entry.Item)
 		next = entry.Seq
 	}
+	if !more && next < l.data.ConnNextSeq {
+		gap = true
+		next = l.data.ConnNextSeq
+	}
 	return items, next, gap, more
 }
 
-func (l *DurableLedger) AckConnections(ackedSeq int64) {
+func (l *DurableLedger) AckConnections(ackedSeq int64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if ackedSeq <= 0 || len(l.conns) == 0 {
-		return
+	if ackedSeq < 0 || ackedSeq > l.data.ConnNextSeq {
+		return fmt.Errorf("invalid connection acknowledgement %d", ackedSeq)
 	}
+	if ackedSeq <= l.data.AckedConn {
+		return nil
+	}
+	d := l.data
 	cut := 0
-	for cut < len(l.conns) && l.conns[cut].Seq <= ackedSeq {
+	for cut < len(d.Pending) && d.Pending[cut].Seq <= ackedSeq {
 		cut++
 	}
-	if cut > 0 {
-		l.conns = append([]queuedConn(nil), l.conns[cut:]...)
-		_ = l.saveConnsLocked()
-	}
+	d.Pending = slices.Clone(d.Pending[cut:])
+	d.AckedConn = ackedSeq
+	return l.commit(d)
 }

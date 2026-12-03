@@ -3,6 +3,7 @@ package tuic
 import (
 	"context"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -37,6 +38,8 @@ type Inbound struct {
 	listener  *listener.Listener
 	tlsConfig tls.ServerConfig
 	server    *tuic.Service[string]
+	usersMu   sync.Mutex
+	listening bool
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TUICInboundOptions) (adapter.Inbound, error) {
@@ -95,6 +98,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 }
 
 func (h *Inbound) UpdateSBCTLUsers(users []option.TUICUser) error {
+	h.usersMu.Lock()
+	defer h.usersMu.Unlock()
+	// sing-quic reads two plain maps while authenticating sessions.
+	if h.listening {
+		return E.New("TUIC user changes require a controlled reload")
+	}
 	var userNameList []string
 	var userUUIDList [][16]byte
 	var userPasswordList []string
@@ -172,10 +181,13 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return err
 	}
 	scope.Add(h.listener.Close)
+	h.usersMu.Lock()
+	defer h.usersMu.Unlock()
 	err = h.server.Start(packetConn)
 	if err != nil {
 		return err
 	}
+	h.listening = true
 	scope.Add(h.server.Close)
 	return nil
 }

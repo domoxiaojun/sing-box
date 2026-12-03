@@ -2,6 +2,7 @@ package sbctlagent
 
 import (
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"golang.org/x/crypto/curve25519"
 )
 
 var (
@@ -31,13 +34,199 @@ func (e *RPCFault) Error() string { return e.Code + ": " + e.Message }
 func rpcFail(code, msg string) error { return &RPCFault{Code: code, Message: msg} }
 
 type Endpoint struct {
-	Protocol  string   `json:"protocol"`
-	Tag       string   `json:"tag"`
-	Server    string   `json:"server"`
-	Port      int      `json:"port"`
-	SNI       string   `json:"sni"`
-	ALPN      []string `json:"alpn"`
-	InboundID string   `json:"inbound_id,omitempty"`
+	Protocol             string   `json:"protocol"`
+	Tag                  string   `json:"tag"`
+	Server               string   `json:"server"`
+	Port                 int      `json:"port"`
+	SNI                  string   `json:"sni"`
+	ALPN                 []string `json:"alpn"`
+	InboundID            string   `json:"inbound_id,omitempty"`
+	TLS                  *bool    `json:"tls,omitempty"`
+	Flow                 string   `json:"flow,omitempty"`
+	Method               string   `json:"method,omitempty"`
+	ServerPassword       string   `json:"server_password,omitempty"`
+	RealityPublicKey     string   `json:"reality_public_key,omitempty"`
+	RealityShortID       string   `json:"reality_short_id,omitempty"`
+	ObfsType             string   `json:"obfs_type,omitempty"`
+	ObfsPassword         string   `json:"obfs_password,omitempty"`
+	UpMbps               int      `json:"up_mbps,omitempty"`
+	DownMbps             int      `json:"down_mbps,omitempty"`
+	TransportType        string   `json:"transport_type,omitempty"`
+	TransportPath        string   `json:"transport_path,omitempty"`
+	TransportHost        string   `json:"transport_host,omitempty"`
+	TransportServiceName string   `json:"transport_service_name,omitempty"`
+}
+
+func isManagedProtocol(p string) bool {
+	switch p {
+	case "anytls", "tuic", "vless", "vmess", "trojan", "hysteria2", "shadowsocks":
+		return true
+	}
+	return false
+}
+
+func isGrantableInbound(in M) bool {
+	p := strVal(in["type"])
+	if !isManagedProtocol(p) {
+		return false
+	}
+	switch p {
+	case "anytls", "tuic", "hysteria2":
+		return boolVal(mapVal(in["tls"])["enabled"])
+	case "shadowsocks":
+		method := strVal(in["method"])
+		if strings.HasPrefix(method, "2022-") {
+			return strVal(in["password"]) != "" || len(sliceVal(in["users"])) > 0
+		}
+		return boolVal(in["managed"]) || len(sliceVal(in["users"])) > 0
+	default:
+		return true
+	}
+}
+
+func deriveRealityPublicKey(privateKey string) string {
+	privateKey = strings.TrimSpace(privateKey)
+	if privateKey == "" {
+		return ""
+	}
+	var priv []byte
+	var err error
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		if b, e := enc.DecodeString(privateKey); e == nil && len(b) == 32 {
+			priv = b
+			break
+		}
+	}
+	if len(priv) != 32 {
+		return ""
+	}
+	pub, err := curve25519.X25519(priv, curve25519.Basepoint)
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(pub)
+}
+
+func firstStringValue(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []any:
+		for _, item := range x {
+			if s := strings.TrimSpace(strVal(item)); s != "" {
+				return s
+			}
+		}
+	case []string:
+		for _, item := range x {
+			if s := strings.TrimSpace(item); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func populateEndpointFromInbound(ep *Endpoint, in M, preferCurrentSNI bool) {
+	p := strVal(in["type"])
+	ep.Protocol = p
+	ep.Port = int(intVal(in["listen_port"]))
+	tlsObj := mapVal(in["tls"])
+	tlsEnabled := boolVal(tlsObj["enabled"])
+	if p == "anytls" || p == "tuic" {
+		ep.TLS = nil
+	} else {
+		ep.TLS = &tlsEnabled
+	}
+	inSNI := strVal(tlsObj["server_name"])
+	if inSNI == "" {
+		inSNI = strVal(mapVal(mapVal(tlsObj["reality"])["handshake"])["server"])
+	}
+	if !preferCurrentSNI && inSNI != "" {
+		ep.SNI = inSNI
+	}
+	if ep.SNI == "" && inSNI != "" {
+		ep.SNI = inSNI
+	}
+	if ep.SNI == "" && tlsEnabled {
+		ep.SNI = ep.Server
+	}
+	if !tlsEnabled && p != "anytls" && p != "tuic" {
+		ep.SNI = ""
+	}
+	if tlsObj["alpn"] != nil {
+		var alpn []string
+		if s, ok := tlsObj["alpn"].(string); ok && s != "" {
+			alpn = []string{s}
+		} else {
+			for _, it := range sliceVal(tlsObj["alpn"]) {
+				if s := strVal(it); s != "" {
+					alpn = append(alpn, s)
+				}
+			}
+		}
+		ep.ALPN = alpn
+	} else if p != "anytls" && p != "tuic" {
+		ep.ALPN = nil
+	}
+
+	ep.RealityPublicKey = ""
+	ep.RealityShortID = ""
+	if reality := mapVal(tlsObj["reality"]); boolVal(reality["enabled"]) {
+		ep.RealityPublicKey = deriveRealityPublicKey(strVal(reality["private_key"]))
+		ep.RealityShortID = firstStringValue(reality["short_id"])
+	}
+
+	ep.Flow = ""
+	if p == "vless" {
+		for _, ru := range sliceVal(in["users"]) {
+			if flow := strVal(mapVal(ru)["flow"]); flow != "" {
+				ep.Flow = flow
+				break
+			}
+		}
+	}
+
+	ep.Method = ""
+	ep.ServerPassword = ""
+	if p == "shadowsocks" {
+		ep.Method = strVal(in["method"])
+		if strings.HasPrefix(ep.Method, "2022-") {
+			ep.ServerPassword = strVal(in["password"])
+		}
+	}
+
+	ep.ObfsType = ""
+	ep.ObfsPassword = ""
+	ep.UpMbps = 0
+	ep.DownMbps = 0
+	if p == "hysteria2" {
+		obfs := mapVal(in["obfs"])
+		ep.ObfsType = strVal(obfs["type"])
+		ep.ObfsPassword = strVal(obfs["password"])
+		ep.UpMbps = int(intVal(in["up_mbps"]))
+		ep.DownMbps = int(intVal(in["down_mbps"]))
+	}
+
+	ep.TransportType = ""
+	ep.TransportPath = ""
+	ep.TransportHost = ""
+	ep.TransportServiceName = ""
+	if p == "vless" || p == "vmess" || p == "trojan" {
+		if tr := mapVal(in["transport"]); strVal(tr["type"]) != "" {
+			ep.TransportType = strVal(tr["type"])
+			ep.TransportPath = strVal(tr["path"])
+			ep.TransportServiceName = strVal(tr["service_name"])
+			ep.TransportHost = firstStringValue(tr["host"])
+			if ep.TransportHost == "" {
+				headers := mapVal(tr["headers"])
+				ep.TransportHost = firstStringValue(headers["Host"])
+				if ep.TransportHost == "" {
+					ep.TransportHost = firstStringValue(headers["host"])
+				}
+			}
+		}
+	}
 }
 
 type Credential struct {
@@ -53,7 +242,7 @@ type Credential struct {
 
 func (c Credential) authFingerprint() string {
 	s := c.Password
-	if c.Protocol == "tuic" && c.UUID != nil {
+	if (c.Protocol == "tuic" || c.Protocol == "vless" || c.Protocol == "vmess") && c.UUID != nil {
 		s = *c.UUID
 	}
 	return sha256Hex([]byte(c.Protocol + ":" + s))
@@ -212,7 +401,7 @@ func normalizeEndpoints(eps []Endpoint) []Endpoint {
 		if out[i].InboundID == "" {
 			out[i].InboundID = legacyInboundID(out[i].Protocol, out[i].Tag)
 		}
-		if len(out[i].ALPN) == 0 {
+		if len(out[i].ALPN) == 0 && (out[i].Protocol == "tuic" || out[i].Protocol == "anytls") {
 			out[i].ALPN = []string{"h3"}
 		}
 	}
@@ -255,12 +444,26 @@ func configureStatisticsConfig(cfg M) error {
 }
 
 func buildManifest(cfg M, state nodeStateDisk) ManifestSpec {
+	userSeenManaged := map[string]bool{}
 	var managedUsers []string
 	if state.LatestRequest != nil {
 		for _, u := range state.LatestRequest.Document.Users {
-			managedUsers = append(managedUsers, u.UserID)
+			if u.UserID != "" && !userSeenManaged[u.UserID] {
+				userSeenManaged[u.UserID] = true
+				managedUsers = append(managedUsers, u.UserID)
+			}
 		}
 	}
+	for _, raw := range sliceVal(cfg["inbounds"]) {
+		for _, ru := range sliceVal(mapVal(raw)["users"]) {
+			name := strVal(mapVal(ru)["name"])
+			if strings.HasPrefix(name, "usr_") && !userSeenManaged[name] {
+				userSeenManaged[name] = true
+				managedUsers = append(managedUsers, name)
+			}
+		}
+	}
+	sort.Strings(managedUsers)
 	excluded := map[string]bool{"sys_probe": true}
 	for _, u := range managedUsers {
 		excluded[u] = true
@@ -347,11 +550,33 @@ func (s *Supervisor) HandleRPC(v M) (M, error) {
 	s.rpcMu.Lock()
 	defer s.rpcMu.Unlock()
 
+	if err := s.finishPending(); err != nil {
+		return nil, err
+	}
+	if s.stateWritePending {
+		if err := s.saveStateLocked(); err != nil {
+			return nil, err
+		}
+	}
+	result, err := s.dispatchRPC(v)
+	if s.pendingChange != nil {
+		s.pendingChange.committing = err == nil
+		if finishErr := s.finishPending(); finishErr != nil {
+			return nil, finishErr
+		}
+	}
+	return result, err
+}
+
+func (s *Supervisor) dispatchRPC(v M) (M, error) {
 	action := strVal(v["action"])
 	switch action {
 	case "inspect":
 		return s.rpcInspect(strVal(v["public_host"]), strVal(v["server_name"]))
 	case "configure":
+		if strVal(v["desired_image"]) != "" || strVal(v["desired_container"]) != "" {
+			return nil, rpcFail("COMPOSE_CHANGE_REQUIRED", "请通过 VPS 的 Compose 更新镜像或容器名称，再重新检查节点")
+		}
 		return s.rpcConfigure(strVal(v["node_id"]), strVal(v["request_id"]), mapVal(v["inspection"]))
 	case "diagnose":
 		return s.rpcDiagnose()
@@ -403,7 +628,7 @@ func (s *Supervisor) rpcInspect(host, serverName string) (M, error) {
 				continue
 			}
 		}
-		if p != "anytls" && p != "tuic" {
+		if !isGrantableInbound(in) {
 			continue
 		}
 		if !bound && host == "" {
@@ -414,19 +639,16 @@ func (s *Supervisor) rpcInspect(host, serverName string) (M, error) {
 			}
 			continue
 		}
-		tlsObj := mapVal(in["tls"])
 		ep := Endpoint{
 			Protocol: p, Tag: tag, Server: host,
 			Port: int(intVal(in["listen_port"])),
-			SNI:  strVal(tlsObj["server_name"]),
-			ALPN: parseALPN(tlsObj["alpn"]),
 		}
 		if old, ok := primary[tag]; ok {
 			ep.InboundID = old.InboundID
 			if ep.Server == "" {
 				ep.Server = old.Server
 			}
-			if ep.SNI == "" {
+			if old.SNI != "" {
 				ep.SNI = old.SNI
 			}
 		}
@@ -436,9 +658,7 @@ func (s *Supervisor) rpcInspect(host, serverName string) (M, error) {
 		if serverName != "" {
 			ep.SNI = serverName
 		}
-		if ep.SNI == "" {
-			ep.SNI = ep.Server
-		}
+		populateEndpointFromInbound(&ep, in, serverName != "")
 		eps = append(eps, ep)
 		for _, ru := range sliceVal(in["users"]) {
 			name := strVal(mapVal(ru)["name"])
@@ -475,7 +695,7 @@ func (s *Supervisor) rpcInspect(host, serverName string) (M, error) {
 		"native_stats_socket": true,
 		"server_name":         serverName,
 		"public_host":         host,
-		"impact":              "启用单容器内置控制与统计账本；支持进程内热重载与用户凭据无损热更新，无需 SSH 或宿主机守护进程。",
+		"impact":              "启用单容器内置控制与统计账本。AnyTLS 用户列表可热更新，TUIC 凭据变更会受控重载并可能中断已有连接。",
 	}
 	clone, _ := decodeObject(canonicalBytes(out))
 	delete(clone, "checked_at")
@@ -503,6 +723,9 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 	actual, err := s.rpcInspect(host, strVal(inspection["server_name"]))
 	if err != nil {
 		return nil, err
+	}
+	if !boolVal(actual["can_adopt"]) {
+		return nil, rpcFail("NODE_NOT_READY", "节点当前没有运行实例")
 	}
 	if strVal(actual["observation_hash"]) != strVal(inspection["observation_hash"]) {
 		return nil, rpcFail("INSPECTION_CHANGED", "节点运行状态或配置已变化，请重新检查")
@@ -535,8 +758,7 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 			if !boundTag[strVal(in["tag"])] {
 				continue
 			}
-			p := strVal(in["type"])
-			if p != "anytls" && p != "tuic" {
+			if !isManagedProtocol(strVal(in["type"])) {
 				continue
 			}
 			var preserved []any
@@ -559,8 +781,7 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 		if !boundTag[strVal(in["tag"])] {
 			continue
 		}
-		p := strVal(in["type"])
-		if p != "anytls" && p != "tuic" {
+		if !isManagedProtocol(strVal(in["type"])) {
 			continue
 		}
 		var fixed []any
@@ -575,6 +796,9 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 	tplBytes := append(canonicalBytes(tplObj), '\n')
 	tplHash := sha256Hex(tplBytes)
 
+	if err := s.beginChange(afterBytes, tplBytes); err != nil {
+		return nil, err
+	}
 	if sha256Hex(rawBefore) != sha256Hex(afterBytes) {
 		if err := s.applyNewConfigBytes(afterBytes); err != nil {
 			return nil, err
@@ -590,8 +814,9 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 	if s.state.MaintenanceReceipts == nil {
 		s.state.MaintenanceReceipts = map[string]MaintenanceReceipt{}
 	}
-	_ = s.ledger.BindNodeID(id)
-	_ = s.flushStatsLocked(false)
+	if err := s.ledger.BindNodeID(id); err != nil {
+		return nil, rpcFail("LEDGER_WRITE_FAILED", err.Error())
+	}
 
 	rt := s.runtimeInfoLocked(rev)
 	res := M{
@@ -610,7 +835,9 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 	}
 	s.state.MaintenanceReceipts[requestID] = MaintenanceReceipt{InputHash: inputHash, Result: res}
 	s.pruneMaintenanceReceiptsLocked()
-	_ = s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -677,7 +904,8 @@ func (s *Supervisor) rpcVerifyInbounds() (M, error) {
 			return nil, rpcFail("PROBE_FAILED", fmt.Sprintf("活动配置缺少入口 %s 或端口不一致", ep.Tag))
 		}
 		item := M{"inbound_id": ep.InboundID, "tag": ep.Tag, "protocol": ep.Protocol, "port": ep.Port, "ok": true}
-		if ep.Protocol == "anytls" {
+		hasTLS := ep.Protocol == "anytls" || (ep.TLS != nil && *ep.TLS && ep.Protocol != "tuic" && ep.Protocol != "hysteria2" && ep.RealityPublicKey == "")
+		if hasTLS {
 			target := net.JoinHostPort("127.0.0.1", strconv.Itoa(ep.Port))
 			conn, dialErr := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", target, &tls.Config{
 				ServerName:         ep.SNI,
@@ -797,6 +1025,9 @@ func (s *Supervisor) rpcSubmit(rawReq any) (M, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.beginChange(rendered, nil); err != nil {
+		return nil, err
+	}
 	if err := s.applyAuthorizationConfigLocked(eps, rendered); err != nil {
 		return nil, err
 	}
@@ -824,7 +1055,9 @@ func (s *Supervisor) rpcSubmit(rawReq any) (M, error) {
 	s.state.LatestRequest = rec
 	cfgObj, _ := decodeObject(rendered)
 	s.recordControlledLocked(cfgObj)
-	_ = s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		return nil, err
+	}
 	return M{"node_id": s.nodeID(), "latest": rec.Receipt()}, nil
 }
 
@@ -875,15 +1108,38 @@ func (s *Supervisor) renderRequestLocked(r NodeRequest) ([]byte, error) {
 		}
 		for _, c := range usersByTag[tag] {
 			for _, fixed := range users {
-				if strVal(fixed["password"]) == c.Password || (c.Protocol == "tuic" && c.UUID != nil && strVal(fixed["uuid"]) == *c.UUID) {
+				uuidConflict := (c.Protocol == "tuic" || c.Protocol == "vless" || c.Protocol == "vmess") && c.UUID != nil && strings.EqualFold(strVal(fixed["uuid"]), *c.UUID)
+				pwConflict := (c.Protocol == "anytls" || c.Protocol == "tuic" || c.Protocol == "trojan" || c.Protocol == "hysteria2" || c.Protocol == "shadowsocks") && c.Password != "" && strVal(fixed["password"]) == c.Password
+				if uuidConflict || pwConflict {
 					return nil, rpcFail("CREDENTIAL_CONFLICT", "凭据与节点保留用户冲突")
 				}
 			}
-			u := M{"name": c.UserID, "password": c.Password}
-			if c.Protocol == "tuic" && c.UUID != nil {
-				u["uuid"] = *c.UUID
+			u := M{"name": c.UserID}
+			switch c.Protocol {
+			case "tuic":
+				u["password"] = c.Password
+				if c.UUID != nil {
+					u["uuid"] = *c.UUID
+				}
+			case "vless":
+				if c.UUID != nil {
+					u["uuid"] = *c.UUID
+				}
+				if ep.Flow != "" {
+					u["flow"] = ep.Flow
+				}
+			case "vmess":
+				if c.UUID != nil {
+					u["uuid"] = *c.UUID
+				}
+				u["alterId"] = 0
+			default:
+				u["password"] = c.Password
 			}
 			users = append(users, u)
+		}
+		if len(users) == 0 && ep.Protocol == "shadowsocks" && !strings.HasPrefix(strVal(in["method"]), "2022-") && strVal(in["password"]) == "" {
+			in["managed"] = true
 		}
 		in["users"] = users
 	}
@@ -1086,30 +1342,54 @@ func (s *Supervisor) rpcProtocolChange(requestID string, change M) (M, error) {
 			cloned["override_port"] = int(intVal(change["target_port"]))
 		}
 		p := strVal(cloned["type"])
-		user := M{"name": strVal(change["username"]), "password": strVal(change["password"])}
-		if p == "tuic" || p == "vmess" || p == "vless" {
-			user["uuid"] = strVal(change["uuid"])
+		if p == "shadowsocks" {
+			method := strVal(cloned["method"])
+			if strings.HasPrefix(method, "2022-") || boolVal(cloned["managed"]) || len(sliceVal(cloned["users"])) > 0 {
+				cloned["users"] = []M{{"name": strVal(change["username"]), "password": strVal(change["password"])}}
+			} else {
+				cloned["password"] = strVal(change["password"])
+				delete(cloned, "users")
+			}
+		} else if p != "direct" {
+			user := M{"name": strVal(change["username"])}
+			switch p {
+			case "vless":
+				user["uuid"] = strVal(change["uuid"])
+				for _, su := range sliceVal(src["users"]) {
+					if flow := strVal(mapVal(su)["flow"]); flow != "" {
+						user["flow"] = flow
+						break
+					}
+				}
+			case "vmess":
+				user["uuid"] = strVal(change["uuid"])
+				user["alterId"] = 0
+			case "tuic":
+				user["uuid"] = strVal(change["uuid"])
+				user["password"] = strVal(change["password"])
+			default:
+				user["password"] = strVal(change["password"])
+			}
+			cloned["users"] = []M{user}
 		}
-		cloned["users"] = []M{user}
 		if sn := strVal(change["server_name"]); sn != "" && cloned["tls"] != nil {
 			mapVal(cloned["tls"])["server_name"] = sn
 		}
 		inboundID := randomID("inb")
 		disIDs[tag] = inboundID
-		if pub := strVal(change["subscription_host"]); pub != "" && (p == "anytls" || p == "tuic") {
-			tlsObj := mapVal(cloned["tls"])
-			sni := strVal(tlsObj["server_name"])
-			if sni == "" {
-				sni = pub
-			}
-			eps = append(eps, Endpoint{Protocol: p, Tag: tag, Server: pub, Port: int(intVal(change["port"])), SNI: sni, ALPN: parseALPN(tlsObj["alpn"]), InboundID: inboundID})
+		if pub := strVal(change["subscription_host"]); pub != "" && isGrantableInbound(cloned) {
+			sn := strVal(change["server_name"])
+			ep := Endpoint{Protocol: p, Tag: tag, Server: pub, Port: int(intVal(change["port"])), SNI: sn, InboundID: inboundID}
+			populateEndpointFromInbound(&ep, cloned, sn != "")
+			eps = append(eps, ep)
 		}
 		cfg["inbounds"] = append(sliceVal(cfg["inbounds"]), cloned)
 		tplClone, _ := decodeObject(canonicalBytes(cloned))
 		tpl["inbounds"] = append(sliceVal(tpl["inbounds"]), tplClone)
 
 	case "edit":
-		for _, doc := range []M{cfg, tpl} {
+		var editedCfgInbound M
+		for idx, doc := range []M{cfg, tpl} {
 			in := findInboundByTag(doc, tag)
 			if in == nil {
 				return nil, rpcFail("NOT_FOUND", "入口不存在")
@@ -1124,22 +1404,43 @@ func (s *Supervisor) rpcProtocolChange(requestID string, change M) (M, error) {
 			if sn := strVal(change["server_name"]); sn != "" && in["tls"] != nil {
 				mapVal(in["tls"])["server_name"] = sn
 			}
+			if idx == 0 {
+				editedCfgInbound = in
+			}
 		}
 		if id, ok := disIDs[tag]; ok && newTag != tag {
 			delete(disIDs, tag)
 			disIDs[newTag] = id
 		}
+		managedIdx := -1
 		for i := range eps {
 			if eps[i].Tag == tag {
-				eps[i].Tag = newTag
-				eps[i].Port = int(intVal(change["port"]))
-				if pub := strVal(change["subscription_host"]); pub != "" {
-					eps[i].Server = pub
-				}
-				if sn := strVal(change["server_name"]); sn != "" {
-					eps[i].SNI = sn
-				}
+				managedIdx = i
+				break
 			}
+		}
+		if managedIdx < 0 && strVal(change["subscription_host"]) != "" && editedCfgInbound != nil && isGrantableInbound(editedCfgInbound) {
+			inboundID := disIDs[newTag]
+			if inboundID == "" {
+				inboundID = legacyInboundID(strVal(editedCfgInbound["type"]), newTag)
+			}
+			pub := strVal(change["subscription_host"])
+			sn := strVal(change["server_name"])
+			ep := Endpoint{Protocol: strVal(editedCfgInbound["type"]), Tag: newTag, Server: pub, Port: int(intVal(change["port"])), SNI: sn, InboundID: inboundID}
+			populateEndpointFromInbound(&ep, editedCfgInbound, sn != "")
+			eps = append(eps, ep)
+		} else if managedIdx >= 0 && editedCfgInbound != nil {
+			ep := &eps[managedIdx]
+			ep.Tag = newTag
+			ep.Port = int(intVal(change["port"]))
+			if pub := strVal(change["subscription_host"]); pub != "" {
+				ep.Server = pub
+			}
+			sn := strVal(change["server_name"])
+			if sn != "" {
+				ep.SNI = sn
+			}
+			populateEndpointFromInbound(ep, editedCfgInbound, sn != "")
 		}
 
 	case "disable", "delete":
@@ -1248,6 +1549,9 @@ func (s *Supervisor) rpcProtocolChange(requestID string, change M) (M, error) {
 	}
 	newCfgBytes := append(canonicalBytes(cfg), '\n')
 	newTplBytes := append(canonicalBytes(tpl), '\n')
+	if err := s.beginChange(newCfgBytes, newTplBytes); err != nil {
+		return nil, err
+	}
 	if err := s.applyNewConfigBytes(newCfgBytes); err != nil {
 		return nil, err
 	}
@@ -1278,7 +1582,9 @@ func (s *Supervisor) rpcProtocolChange(requestID string, change M) (M, error) {
 	}
 	s.state.MaintenanceReceipts[requestID] = MaintenanceReceipt{InputHash: inputHash, Result: res}
 	s.pruneMaintenanceReceiptsLocked()
-	_ = s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -1366,6 +1672,9 @@ func (s *Supervisor) rpcConfigChange(requestID string, change M) (M, error) {
 	}
 	newCfgBytes := append(canonicalBytes(cfg), '\n')
 	newTplBytes := append(canonicalBytes(tpl), '\n')
+	if err := s.beginChange(newCfgBytes, newTplBytes); err != nil {
+		return nil, err
+	}
 	if err := s.applyNewConfigBytes(newCfgBytes); err != nil {
 		return nil, err
 	}
@@ -1380,7 +1689,9 @@ func (s *Supervisor) rpcConfigChange(requestID string, change M) (M, error) {
 	}
 	s.state.MaintenanceReceipts[requestID] = MaintenanceReceipt{InputHash: inputHash, Result: res}
 	s.pruneMaintenanceReceiptsLocked()
-	_ = s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -1403,7 +1714,9 @@ func (s *Supervisor) rpcRestart(requestID string) (M, error) {
 	}
 	s.state.MaintenanceReceipts[requestID] = MaintenanceReceipt{InputHash: inputHash, Result: res}
 	s.pruneMaintenanceReceiptsLocked()
-	_ = s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -1460,7 +1773,9 @@ func (s *Supervisor) rpcConfigSnapshot() (M, error) {
 		return nil, err
 	}
 	s.refreshObservationLocked(cfg)
-	_ = s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		return nil, err
+	}
 	cfgHash := sha256Hex(raw)
 	applied := s.isRunning() && s.activeConfigHash() == cfgHash
 	var rev int64
@@ -1471,7 +1786,7 @@ func (s *Supervisor) rpcConfigSnapshot() (M, error) {
 	for _, rv := range sliceVal(cfg["inbounds"]) {
 		in := mapVal(rv)
 		p := strVal(in["type"])
-		if p != "anytls" && p != "tuic" {
+		if !isManagedProtocol(p) {
 			continue
 		}
 		var users []M
@@ -1532,6 +1847,9 @@ func (s *Supervisor) rpcAdoptConfig(adoption M) (M, error) {
 	if r.NodeID != s.nodeID() || r.TemplateHash != tplHash {
 		return nil, rpcFail("NODE_BINDING", "配置接管目标不一致")
 	}
+	if err := s.beginChange(nil, tplBytes); err != nil {
+		return nil, err
+	}
 	if err := atomicWriteFile(s.templatePath(), tplBytes, 0600); err != nil {
 		return nil, rpcFail("IO_ERROR", err.Error())
 	}
@@ -1551,7 +1869,9 @@ func (s *Supervisor) rpcAdoptConfig(adoption M) (M, error) {
 		State: "verified", AcceptedAt: now, AppliedAt: now, VerifiedAt: now,
 		ConfigHash: cfgHash, AppliedEpoch: s.activeEpoch(), Document: r,
 	}
-	_ = s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		return nil, err
+	}
 	proof := M{
 		"template_hash":  tplHash,
 		"endpoints_hash": digestValue(nextEps),
@@ -1607,14 +1927,7 @@ func projectExternalConfig(currentEps []Endpoint, cfg M) ([]Endpoint, M, error) 
 			return nil, nil, rpcFail("BINDING_CONFLICT", "多个入口绑定到同一标签")
 		}
 		claimed[e.Tag] = true
-		e.Port = int(intVal(in["listen_port"]))
-		tlsObj := mapVal(in["tls"])
-		if sni := strVal(tlsObj["server_name"]); sni != "" {
-			e.SNI = sni
-		}
-		if tlsObj["alpn"] != nil {
-			e.ALPN = parseALPN(tlsObj["alpn"])
-		}
+		populateEndpointFromInbound(e, in, false)
 		var kept []any
 		for _, ru := range sliceVal(in["users"]) {
 			name := strVal(mapVal(ru)["name"])

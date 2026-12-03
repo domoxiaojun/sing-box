@@ -41,13 +41,15 @@ type Service struct {
 	history  []Connection
 	sequence uint64
 
-	rateMutex     sync.Mutex
-	rateAt        time.Time
-	prevTotal     pair
-	prevInbounds  map[string]pair
-	prevOutbounds map[string]pair
-	curTotalBps   pair
-	curInboundBps map[string]pair
+	targetSampler  liveSampler
+	rateMutex      sync.Mutex
+	rateAt         time.Time
+	prevTotal      pair
+	prevInbounds   map[string]pair
+	prevOutbounds  map[string]pair
+	curTotalBps    pair
+	curRateValid   bool
+	curInboundBps  map[string]pair
 	curOutboundBps map[string]pair
 }
 
@@ -136,10 +138,12 @@ type Response struct {
 	Sequence             uint64          `json:"sequence"`
 	SampledAt            string          `json:"sampled_at"`
 	Capabilities         map[string]bool `json:"capabilities,omitempty"`
+	Targets              *LiveTargets    `json:"targets,omitempty"`
 	Counters             *Counters       `json:"counters,omitempty"`
 	Inbounds             []CounterItem   `json:"inbounds,omitempty"`
 	Outbounds            []CounterItem   `json:"outbounds,omitempty"`
 	LocalUsers           []CounterItem   `json:"local_users,omitempty"`
+	ManagedUsers         []CounterItem   `json:"managed_users,omitempty"`
 	ActiveConnections    []Connection    `json:"active_connections_list,omitempty"`
 	Connections          []Connection    `json:"connections,omitempty"`
 	ConnectionSequence   uint64          `json:"connection_sequence"`
@@ -149,6 +153,7 @@ type Response struct {
 }
 
 type Counters struct {
+	RateValid         bool  `json:"rate_valid"`
 	UploadBytes       int64 `json:"upload_bytes"`
 	DownloadBytes     int64 `json:"download_bytes"`
 	UploadBps         int64 `json:"upload_bps"`
@@ -157,6 +162,7 @@ type Counters struct {
 }
 
 type CounterItem struct {
+	RateValid     bool   `json:"rate_valid,omitempty"`
 	Tag           string `json:"tag"`
 	UploadBytes   int64  `json:"upload_bytes"`
 	DownloadBytes int64  `json:"download_bytes"`
@@ -165,22 +171,26 @@ type CounterItem struct {
 }
 
 type Connection struct {
-	Sequence      uint64   `json:"sequence"`
-	ID            string   `json:"id"`
-	Inbound       string   `json:"inbound,omitempty"`
-	InboundType   string   `json:"inbound_type,omitempty"`
-	Network       string   `json:"network,omitempty"`
-	Domain        string   `json:"domain,omitempty"`
-	Destination   string   `json:"destination,omitempty"`
-	Source        string   `json:"source,omitempty"`
-	Outbound      string   `json:"outbound,omitempty"`
-	OutboundType  string   `json:"outbound_type,omitempty"`
-	Chain         []string `json:"chain,omitempty"`
-	Rule          string   `json:"rule,omitempty"`
-	UploadBytes   int64    `json:"upload_bytes"`
-	DownloadBytes int64    `json:"download_bytes"`
-	StartedAt     string   `json:"started_at"`
-	ClosedAt      string   `json:"closed_at"`
+	RequestedDestination string   `json:"requested_destination,omitempty"`
+	DestinationIP        string   `json:"destination_ip,omitempty"`
+	DestinationPort      uint16   `json:"destination_port,omitempty"`
+	DomainSource         string   `json:"domain_source,omitempty"`
+	Sequence             uint64   `json:"sequence"`
+	ID                   string   `json:"id"`
+	Inbound              string   `json:"inbound,omitempty"`
+	InboundType          string   `json:"inbound_type,omitempty"`
+	Network              string   `json:"network,omitempty"`
+	Domain               string   `json:"domain,omitempty"`
+	Destination          string   `json:"destination,omitempty"`
+	Source               string   `json:"source,omitempty"`
+	Outbound             string   `json:"outbound,omitempty"`
+	OutboundType         string   `json:"outbound_type,omitempty"`
+	Chain                []string `json:"chain,omitempty"`
+	Rule                 string   `json:"rule,omitempty"`
+	UploadBytes          int64    `json:"upload_bytes"`
+	DownloadBytes        int64    `json:"download_bytes"`
+	StartedAt            string   `json:"started_at"`
+	ClosedAt             string   `json:"closed_at"`
 }
 
 type (
@@ -194,10 +204,10 @@ func (s *Service) Query(req Request) Response {
 	result := Response{SchemaVersion: SchemaVersion, NodeID: s.options.NodeID, RuntimeEpoch: s.epoch, Sequence: s.reads.Add(1)}
 	switch req.Action {
 	case "capabilities":
-		result.Capabilities = map[string]bool{"counters": true, "connections": true, "active_connections": true, "rates": true, "domains": true, "rules": true, "outbounds": true}
-	case "counters", "snapshot", "connections":
+		result.Capabilities = map[string]bool{"counters": true, "connections": true, "active_connections": true, "rates": true, "target_rates": true, "domains": true, "rules": true, "outbounds": true}
+	case "counters", "snapshot", "ledger_snapshot", "connections":
 		if req.Action != "connections" {
-			s.readCounters(&result)
+			s.readCounters(&result, req.Action != "ledger_snapshot")
 		}
 		if req.Action != "counters" {
 			s.readConnections(req, &result)
@@ -236,6 +246,13 @@ func buildConnection(item *trafficcontrol.TrackerMetadata, up, down int64, close
 		Chain: append([]string(nil), item.Chain[:min(16, len(item.Chain))]...), UploadBytes: up, DownloadBytes: down,
 		StartedAt: item.CreatedAt.UTC().Format(time.RFC3339Nano),
 	}
+	target := targetsOf(&item.Metadata)
+	c.Domain, c.DomainSource = target.domain, target.source
+	c.RequestedDestination = addrString(target.requested)
+	c.DestinationPort = item.Metadata.Destination.Port
+	if target.ip.IsValid() {
+		c.DestinationIP = target.ip.String()
+	}
 	if closed && !item.ClosedAt.IsZero() {
 		c.ClosedAt = item.ClosedAt.UTC().Format(time.RFC3339Nano)
 	}
@@ -246,61 +263,37 @@ func buildConnection(item *trafficcontrol.TrackerMetadata, up, down int64, close
 	return c
 }
 
-func (s *Service) readCounters(r *Response) {
+func (s *Service) readCounters(r *Response, live bool) {
 	all := newTotals()
-	var active []Connection
-	s.manager.VisitStats(func() {
-		s.mutex.Lock()
-		all.copyFrom(s.closed)
-		s.mutex.Unlock()
-	}, func(item *trafficcontrol.TrackerMetadata) {
-		up, down := item.Upload.Load(), item.Download.Load()
-		all.count(item, up, down)
-		all.total.ActiveConnections++
-		active = append(active, buildConnection(item, up, down, false))
-	})
-	nowTime := time.Now()
-	totalBps, inBps, outBps := s.sampleRates(nowTime, pair{all.total.UploadBytes, all.total.DownloadBytes}, all.inbounds, all.outbounds)
-	all.total.UploadBps = totalBps.up
-	all.total.DownloadBps = totalBps.down
+	begin := func() { s.mutex.Lock(); all.copyFrom(s.closed); s.mutex.Unlock() }
+	var inBps, outBps map[string]pair
+	if live {
+		s.rateMutex.Lock()
+		at := time.Now()
+		s.targetSampler.collect(&all, s.manager, begin, s.rateAt, at, r)
+		var totalBps pair
+		totalBps, inBps, outBps = s.sampleRates(at, pair{all.total.UploadBytes, all.total.DownloadBytes}, all.inbounds, all.outbounds)
+		all.total.RateValid = s.curRateValid
+		all.total.UploadBps, all.total.DownloadBps = totalBps.up, totalBps.down
+		s.rateMutex.Unlock()
+	} else {
+		s.manager.VisitStats(begin, func(item *trafficcontrol.TrackerMetadata) {
+			all.count(item, item.Upload.Load(), item.Download.Load())
+			all.total.ActiveConnections++
+		})
+	}
 	r.Counters = &all.total
 	r.Inbounds = counterItems(all.inbounds, inBps)
 	r.Outbounds = counterItems(all.outbounds, outBps)
 	r.LocalUsers = counterItems(all.users, nil)
-	if len(active) > 0 {
-		sort.Slice(active, func(i, j int) bool {
-			ti := active[i].UploadBytes + active[i].DownloadBytes
-			tj := active[j].UploadBytes + active[j].DownloadBytes
-			if ti != tj {
-				return ti > tj
-			}
-			return active[i].StartedAt > active[j].StartedAt
-		})
-		if len(active) > maxActiveItems {
-			active = active[:maxActiveItems]
-		}
-		r.ActiveConnections = active
-	}
+	r.ManagedUsers = counterItems(all.managedUsers, nil)
 }
 
 func computeBps(cur, prev pair, elapsed time.Duration) pair {
-	if elapsed <= 0 {
-		return pair{}
-	}
-	ns := elapsed.Nanoseconds()
-	var out pair
-	if cur.up > prev.up {
-		out.up = (cur.up - prev.up) * 1_000_000_000 / ns
-	}
-	if cur.down > prev.down {
-		out.down = (cur.down - prev.down) * 1_000_000_000 / ns
-	}
-	return out
+	return pair{bytesPerSecond(cur.up-prev.up, elapsed), bytesPerSecond(cur.down-prev.down, elapsed)}
 }
 
 func (s *Service) sampleRates(at time.Time, total pair, inbounds, outbounds map[string]pair) (pair, map[string]pair, map[string]pair) {
-	s.rateMutex.Lock()
-	defer s.rateMutex.Unlock()
 	if s.rateAt.IsZero() {
 		s.rateAt = at
 		s.prevTotal = total
@@ -309,17 +302,21 @@ func (s *Service) sampleRates(at time.Time, total pair, inbounds, outbounds map[
 		return pair{}, nil, nil
 	}
 	elapsed := at.Sub(s.rateAt)
-	if elapsed >= 200*time.Millisecond {
-		s.curTotalBps = computeBps(total, s.prevTotal, elapsed)
+	if elapsed >= minRateWindow {
+		s.curRateValid = elapsed <= maxRateWindow && total.up >= s.prevTotal.up && total.down >= s.prevTotal.down
+		s.curTotalBps = pair{}
+		if s.curRateValid {
+			s.curTotalBps = computeBps(total, s.prevTotal, elapsed)
+		}
 		inRates := make(map[string]pair, len(inbounds))
 		for k, v := range inbounds {
-			if prev, ok := s.prevInbounds[k]; ok {
+			if prev, ok := s.prevInbounds[k]; ok && s.curRateValid && v.up >= prev.up && v.down >= prev.down {
 				inRates[k] = computeBps(v, prev, elapsed)
 			}
 		}
 		outRates := make(map[string]pair, len(outbounds))
 		for k, v := range outbounds {
-			if prev, ok := s.prevOutbounds[k]; ok {
+			if prev, ok := s.prevOutbounds[k]; ok && s.curRateValid && v.up >= prev.up && v.down >= prev.down {
 				outRates[k] = computeBps(v, prev, elapsed)
 			}
 		}
@@ -385,12 +382,12 @@ func (s *Service) recordClose(item *trafficcontrol.TrackerMetadata) {
 type pair struct{ up, down int64 }
 
 type totals struct {
-	total                      Counters
-	inbounds, outbounds, users map[string]pair
+	total                                   Counters
+	inbounds, outbounds, users, managedUsers map[string]pair
 }
 
 func newTotals() totals {
-	return totals{inbounds: map[string]pair{}, outbounds: map[string]pair{}, users: map[string]pair{}}
+	return totals{inbounds: map[string]pair{}, outbounds: map[string]pair{}, users: map[string]pair{}, managedUsers: map[string]pair{}}
 }
 
 func (t *totals) copyFrom(closed totals) {
@@ -403,6 +400,9 @@ func (t *totals) copyFrom(closed totals) {
 	}
 	for k, v := range closed.users {
 		t.users[k] = v
+	}
+	for k, v := range closed.managedUsers {
+		t.managedUsers[k] = v
 	}
 }
 
@@ -417,7 +417,10 @@ func (t *totals) count(item *trafficcontrol.TrackerMetadata, up, down int64) {
 	}
 	add(t.inbounds, item.Metadata.Inbound)
 	add(t.outbounds, item.Outbound)
-	if name := item.Metadata.User; name != "sys_probe" && !strings.HasPrefix(name, "usr_") {
+	name := item.Metadata.User
+	if strings.HasPrefix(name, "usr_") {
+		add(t.managedUsers, name)
+	} else if name != "sys_probe" {
 		add(t.users, name)
 	}
 }
@@ -427,6 +430,7 @@ func counterItems(values map[string]pair, rates map[string]pair) []CounterItem {
 	for tag, value := range values {
 		item := CounterItem{Tag: tag, UploadBytes: value.up, DownloadBytes: value.down}
 		if r, ok := rates[tag]; ok {
+			item.RateValid = true
 			item.UploadBps = r.up
 			item.DownloadBps = r.down
 		}

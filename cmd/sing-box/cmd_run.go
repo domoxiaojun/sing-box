@@ -192,6 +192,7 @@ func run() error {
 			AgentToken:       os.Getenv("SBCTL_AGENT_TOKEN"),
 			RegistrationCode: os.Getenv("SBCTL_REGISTRATION_CODE"),
 			StateDir:         os.Getenv("SBCTL_STATE_DIR"),
+			TrafficInterface: os.Getenv("SBCTL_TRAFFIC_INTERFACE"),
 			ConfigPath:       configPaths[0],
 			Version:          C.Version,
 			Factory: func(rawJSON []byte) (sbctlagent.BoxInstance, context.CancelFunc, error) {

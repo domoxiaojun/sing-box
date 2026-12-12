@@ -810,7 +810,14 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 	s.state.NodeID = id
 	s.state.TemplateHash = tplHash
 	s.state.Endpoints = eps
-	s.recordControlledLocked(cfg)
+	// configureStatisticsConfig may add tags and user metadata before the
+	// candidate is written. Record the exact committed configuration so a
+	// restart does not report a permanent external drift.
+	committedCfg, decodeErr := decodeObject(afterBytes)
+	if decodeErr != nil {
+		return nil, rpcFail("CONFIG_WRITE_FAILED", decodeErr.Error())
+	}
+	s.recordControlledLocked(committedCfg)
 	if s.state.MaintenanceReceipts == nil {
 		s.state.MaintenanceReceipts = map[string]MaintenanceReceipt{}
 	}

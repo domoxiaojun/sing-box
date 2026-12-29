@@ -45,6 +45,7 @@ type SupervisorConfig struct {
 	Version          string
 	BuildID          string
 	Factory          InstanceFactory
+	LogRing          *LogRing
 }
 
 type agentCredDisk struct {
@@ -85,6 +86,8 @@ type Supervisor struct {
 	state             nodeStateDisk
 	ledger            *DurableLedger
 	minutes           *minuteSpool
+	hostMetrics       *hostMetricsSampler
+	logRing           *LogRing
 
 	instMu     sync.RWMutex
 	instance   BoxInstance
@@ -126,14 +129,20 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 	}
 	cfg.ControlURL = strings.TrimRight(strings.TrimSpace(cfg.ControlURL), "/")
 
+	logRing := cfg.LogRing
+	if logRing == nil {
+		logRing = NewLogRing(defaultLogRingCap)
+	}
 	s := &Supervisor{
-		cfg:        cfg,
-		configPath: cfg.ConfigPath,
-		stateDir:   cfg.StateDir,
-		version:    cfg.Version,
-		buildID:    cfg.BuildID,
-		agentToken: strings.TrimSpace(cfg.AgentToken),
-		httpClient: &http.Client{Timeout: 35 * time.Second},
+		cfg:         cfg,
+		configPath:  cfg.ConfigPath,
+		stateDir:    cfg.StateDir,
+		version:     cfg.Version,
+		buildID:     cfg.BuildID,
+		agentToken:  strings.TrimSpace(cfg.AgentToken),
+		httpClient:  &http.Client{Timeout: 35 * time.Second},
+		hostMetrics: newHostMetricsSampler(cfg.StateDir),
+		logRing:     logRing,
 	}
 	if err := s.recoverOnStartup(); err != nil {
 		return nil, err
@@ -613,7 +622,7 @@ func (s *Supervisor) ensureRegistered(ctx context.Context) error {
 		"registration_code": s.cfg.RegistrationCode,
 		"public_key":        pubKey,
 		"version":           s.version,
-		"capabilities":      M{"embedded": true, "hot_reload": true, "hot_users": false, "hot_users_anytls": true, "hot_users_tuic": false, "live_telemetry": true, "stats": true},
+		"capabilities":      M{"embedded": true, "hot_reload": true, "hot_users": false, "hot_users_anytls": true, "hot_users_tuic": false, "live_telemetry": true, "stats": true, "host_metrics": true, "logs": true},
 	}, 15*time.Second)
 	if err != nil {
 		return err
@@ -769,6 +778,11 @@ func (s *Supervisor) buildTelemetryPayload() (M, error) {
 	}
 	if nic := observedHostInterface(s.cfg.TrafficInterface); nic != nil {
 		payload["host_interface"] = nic
+	}
+	if s.hostMetrics != nil {
+		if hm := s.hostMetrics.Sample(false); hm != nil {
+			payload["host_metrics"] = hm
+		}
 	}
 	return payload, nil
 }

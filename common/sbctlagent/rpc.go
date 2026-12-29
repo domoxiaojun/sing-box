@@ -587,7 +587,11 @@ func (s *Supervisor) dispatchRPC(v M) (M, error) {
 	case "submit":
 		return s.rpcSubmit(v["request"])
 	case "protocols":
-		return s.rpcProtocols()
+		result, err := s.rpcProtocols(mapVal(v["discovery"]))
+		if err == nil && boolVal(v["include_features"]) {
+			result["supports_presets"] = true
+		}
+		return result, err
 	case "protocol_change":
 		return s.rpcProtocolChange(strVal(v["request_id"]), mapVal(v["change"]))
 	case "config":
@@ -602,6 +606,10 @@ func (s *Supervisor) dispatchRPC(v M) (M, error) {
 		return s.rpcConfigSnapshot()
 	case "adopt_config":
 		return s.rpcAdoptConfig(mapVal(v["adoption"]))
+	case "host_metrics":
+		return s.rpcHostMetrics()
+	case "logs":
+		return s.rpcLogs(int(intVal(v["limit"])), strVal(v["level"]), strVal(v["q"]))
 	default:
 		return nil, rpcFail("ACTION_REJECTED", "不支持的节点动作: "+action)
 	}
@@ -1271,10 +1279,15 @@ func (s *Supervisor) buildCatalogLocked(cfg M) M {
 	}
 }
 
-func (s *Supervisor) rpcProtocols() (M, error) {
-	_, cfg, err := s.readDiskConfig()
+func (s *Supervisor) rpcProtocols(discovery M) (M, error) {
+	raw, cfg, err := s.readDiskConfig()
 	if err != nil {
 		return nil, err
+	}
+	if len(discovery) > 0 {
+		if err := s.discoverEndpoints(raw, cfg, discovery); err != nil {
+			return nil, err
+		}
 	}
 	return s.buildCatalogLocked(cfg), nil
 }
@@ -1324,18 +1337,9 @@ func (s *Supervisor) rpcProtocolChange(requestID string, change M) (M, error) {
 	var retirementEvidence M
 	switch action {
 	case "create":
-		srcTag := strVal(change["source_tag"])
-		src := findInboundByTag(cfg, srcTag)
-		if src == nil {
-			for _, d := range disInbounds {
-				if strVal(d["tag"]) == srcTag {
-					src = d
-					break
-				}
-			}
-		}
-		if src == nil {
-			return nil, rpcFail("NOT_FOUND", "未找到源协议模板")
+		src, err := protocolSource(cfg, disInbounds, change)
+		if err != nil {
+			return nil, err
 		}
 		if findInboundByTag(cfg, tag) != nil {
 			return nil, rpcFail("TAG_CONFLICT", "入口标签已存在")
@@ -1945,6 +1949,29 @@ func projectExternalConfig(currentEps []Endpoint, cfg M) ([]Endpoint, M, error) 
 		in["users"] = kept
 	}
 	return eps, tpl, nil
+}
+
+func (s *Supervisor) rpcHostMetrics() (M, error) {
+	if s.hostMetrics == nil {
+		s.hostMetrics = newHostMetricsSampler(s.stateDir)
+	}
+	sample := s.hostMetrics.Sample(true)
+	out, err := decodeObject(canonicalBytes(sample))
+	if err != nil {
+		return nil, rpcFail("METRICS_FAILED", "序列化主机资源指标失败: "+err.Error())
+	}
+	return out, nil
+}
+
+func (s *Supervisor) rpcLogs(limit int, level, query string) (M, error) {
+	lines, total := s.logRing.Query(limit, level, query)
+	if lines == nil {
+		lines = []LogEntry{}
+	}
+	return M{
+		"lines": lines,
+		"total": total,
+	}, nil
 }
 
 var _ = netip.ParseAddr

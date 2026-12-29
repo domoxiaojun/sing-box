@@ -229,4 +229,20 @@ func TestProtocolMatrixSevenProtocolsAndManagedUserStats(t *testing.T) {
 	if len(sup.state.Endpoints) != 8 {
 		t.Fatalf("expected 8 managed endpoints after create, got %d", len(sup.state.Endpoints))
 	}
+	advertised, err := sup.HandleRPC(M{"action": "protocols", "include_features": true})
+	if err != nil || !boolVal(advertised["supports_presets"]) {
+		t.Fatal(advertised, err)
+	}
+	presetRequest := M{"action": "protocol_change", "request_id": "njob_preset01", "change": M{"action": "create", "base_hash": advertised["hash"], "tag": "vmess-fresh", "listen": "::", "port": 19447, "username": "local_guest", "uuid": "55555555-5555-5555-5555-555555555555", "preset": M{"kind": "vmess", "ws_path": "/test"}}}
+	for range 2 {
+		if _, err = sup.HandleRPC(presetRequest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, fresh, err := sup.readDiskConfig()
+	entry := findInboundByTag(fresh, "vmess-fresh")
+	if err != nil || strVal(mapVal(entry["transport"])["path"]) != "/test" {
+		t.Fatal(err, entry)
+	}
+
 }

@@ -186,6 +186,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		logRing := sbctlagent.NewLogRing(1000)
 		sup, supErr := sbctlagent.NewSupervisor(sbctlagent.SupervisorConfig{
 			ControlURL:       controlURL,
 			NodeID:           os.Getenv("SBCTL_NODE_ID"),
@@ -195,12 +196,20 @@ func run() error {
 			TrafficInterface: os.Getenv("SBCTL_TRAFFIC_INTERFACE"),
 			ConfigPath:       configPaths[0],
 			Version:          C.Version,
+			LogRing:          logRing,
 			Factory: func(rawJSON []byte) (sbctlagent.BoxInstance, context.CancelFunc, error) {
 				opts, err := json.UnmarshalExtendedContext[option.Options](globalCtx, rawJSON)
 				if err != nil {
 					return nil, nil, err
 				}
-				return create(opts)
+				inst, cancel, err := create(opts)
+				if err != nil {
+					return nil, nil, err
+				}
+				if lf := inst.LogFactory(); lf != nil {
+					lf.AttachPlatformWriter(logRing)
+				}
+				return inst, cancel, nil
 			},
 		})
 		if supErr != nil {

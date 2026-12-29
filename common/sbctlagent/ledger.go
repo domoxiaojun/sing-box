@@ -166,6 +166,7 @@ type TrafficConnection struct {
 	DomainSource         string   `json:"domain_source,omitempty"`
 	Sequence             uint64   `json:"sequence,omitempty"`
 	ID                   string   `json:"id"`
+	User                 string   `json:"user,omitempty"`
 	InboundID            string   `json:"inbound_id,omitempty"`
 	Inbound              string   `json:"inbound,omitempty"`
 	InboundType          string   `json:"inbound_type,omitempty"`
@@ -521,7 +522,7 @@ func (l *DurableLedger) IngestStats(svc *sbctlstats.Service, configHash string, 
 		for _, c := range resp.Connections {
 			d.ConnNextSeq++
 			tc := TrafficConnection{
-				ID: c.ID, InboundID: inboundIDByTag[c.Inbound], Inbound: c.Inbound, InboundType: c.InboundType,
+				ID: c.ID, User: c.User, InboundID: inboundIDByTag[c.Inbound], Inbound: c.Inbound, InboundType: c.InboundType,
 				Network: c.Network, Domain: c.Domain, Destination: c.Destination, Source: c.Source,
 				RequestedDestination: c.RequestedDestination, DestinationIP: c.DestinationIP, DestinationPort: c.DestinationPort, DomainSource: c.DomainSource,
 				Outbound: c.Outbound, OutboundType: c.OutboundType, Chain: c.Chain, Rule: c.Rule,

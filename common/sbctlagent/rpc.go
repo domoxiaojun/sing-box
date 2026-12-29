@@ -1599,11 +1599,19 @@ func (s *Supervisor) rpcProtocolChange(requestID string, change M) (M, error) {
 	return res, nil
 }
 
-var replaceableSections = []string{"log", "dns", "ntp", "route"}
+var replaceableSections = []string{"log", "dns", "ntp", "route", "endpoints", "certificate"}
 
 func buildConfigView(nodeID string, cfg M) M {
 	sections := M{}
 	for _, name := range replaceableSections {
+		if name == "endpoints" {
+			if arr := sliceVal(cfg[name]); len(arr) > 0 {
+				sections[name] = M{"items": arr}
+			} else {
+				sections[name] = mapVal(cfg[name])
+			}
+			continue
+		}
 		sections[name] = mapVal(cfg[name])
 	}
 	var outbounds []M
@@ -1676,6 +1684,15 @@ func (s *Supervisor) rpcConfigChange(requestID string, change M) (M, error) {
 	for _, doc := range []M{cfg, tpl} {
 		if len(content) == 0 {
 			delete(doc, section)
+		} else if section == "endpoints" {
+			cloned, _ := decodeObject(canonicalBytes(content))
+			if items := sliceVal(cloned["items"]); len(items) > 0 {
+				doc[section] = items
+			} else if strVal(cloned["type"]) != "" {
+				doc[section] = []any{cloned}
+			} else {
+				delete(doc, section)
+			}
 		} else {
 			cloned, _ := decodeObject(canonicalBytes(content))
 			doc[section] = cloned

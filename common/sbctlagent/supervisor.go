@@ -622,7 +622,7 @@ func (s *Supervisor) ensureRegistered(ctx context.Context) error {
 		"registration_code": s.cfg.RegistrationCode,
 		"public_key":        pubKey,
 		"version":           s.version,
-		"capabilities":      M{"embedded": true, "hot_reload": true, "hot_users": false, "hot_users_anytls": true, "hot_users_tuic": false, "live_telemetry": true, "stats": true, "host_metrics": true, "logs": true},
+		"capabilities":      M{"embedded": true, "hot_reload": true, "hot_users": false, "hot_users_anytls": true, "hot_users_tuic": false, "live_telemetry": true, "stats": true, "host_metrics": true, "logs": true, "user_connection_audit": true},
 	}, 15*time.Second)
 	if err != nil {
 		return err
@@ -742,7 +742,7 @@ func (s *Supervisor) buildTelemetryPayload() (M, error) {
 		}
 		for _, ac := range q.ActiveConnections {
 			live.ActiveItems = append(live.ActiveItems, TrafficConnection{
-				ID: ac.ID, InboundID: inboundIDMap[ac.Inbound], Inbound: ac.Inbound, InboundType: ac.InboundType,
+				ID: ac.ID, User: ac.User, InboundID: inboundIDMap[ac.Inbound], Inbound: ac.Inbound, InboundType: ac.InboundType,
 				Network: ac.Network, Domain: ac.Domain, Destination: ac.Destination, Source: ac.Source,
 				RequestedDestination: ac.RequestedDestination, DestinationIP: ac.DestinationIP, DestinationPort: ac.DestinationPort, DomainSource: ac.DomainSource,
 				Outbound: ac.Outbound, OutboundType: ac.OutboundType, Chain: ac.Chain, Rule: ac.Rule,

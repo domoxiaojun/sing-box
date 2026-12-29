@@ -177,6 +177,7 @@ type Connection struct {
 	DomainSource         string   `json:"domain_source,omitempty"`
 	Sequence             uint64   `json:"sequence"`
 	ID                   string   `json:"id"`
+	User                 string   `json:"user,omitempty"`
 	Inbound              string   `json:"inbound,omitempty"`
 	InboundType          string   `json:"inbound_type,omitempty"`
 	Network              string   `json:"network,omitempty"`
@@ -240,7 +241,7 @@ func addrString(addr M.Socksaddr) string {
 
 func buildConnection(item *trafficcontrol.TrackerMetadata, up, down int64, closed bool) Connection {
 	c := Connection{
-		ID: item.ID.String(), Inbound: item.Metadata.Inbound, InboundType: item.Metadata.InboundType,
+		ID: item.ID.String(), User: item.Metadata.User, Inbound: item.Metadata.Inbound, InboundType: item.Metadata.InboundType,
 		Network: item.Metadata.Network, Domain: item.Metadata.Domain, Destination: addrString(item.Metadata.Destination),
 		Source: addrString(item.Metadata.Source), Outbound: item.Outbound, OutboundType: item.OutboundType,
 		Chain: append([]string(nil), item.Chain[:min(16, len(item.Chain))]...), UploadBytes: up, DownloadBytes: down,

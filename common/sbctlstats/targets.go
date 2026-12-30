@@ -175,14 +175,18 @@ func (s *liveSampler) collect(all *totals, manager *trafficcontrol.Manager, begi
 		if rotate {
 			s.next[item.ID] = current
 		}
-		target := targetsOf(&item.Metadata)
-		if target.domain != "" {
-			report.DomainConnections++
-			addGroup(s.domainGroups, target.domain, current, delta)
-		}
-		if target.ip.IsValid() {
-			report.IPConnections++
-			addGroup(s.ipGroups, target.ip, current, delta)
+		// Skip L4 direct port-forward connections from live target rankings so
+		// landing server addresses do not pollute real destination domain/IP leaderboards.
+		if !strings.EqualFold(item.Metadata.InboundType, "direct") {
+			target := targetsOf(&item.Metadata)
+			if target.domain != "" {
+				report.DomainConnections++
+				addGroup(s.domainGroups, target.domain, current, delta)
+			}
+			if target.ip.IsValid() {
+				report.IPConnections++
+				addGroup(s.ipGroups, target.ip, current, delta)
+			}
 		}
 	})
 	if rotate {

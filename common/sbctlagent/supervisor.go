@@ -622,7 +622,7 @@ func (s *Supervisor) ensureRegistered(ctx context.Context) error {
 		"registration_code": s.cfg.RegistrationCode,
 		"public_key":        pubKey,
 		"version":           s.version,
-		"capabilities":      M{"embedded": true, "hot_reload": true, "hot_users": false, "hot_users_anytls": true, "hot_users_tuic": false, "live_telemetry": true, "stats": true, "host_metrics": true, "logs": true, "user_connection_audit": true},
+		"capabilities":      M{"embedded": true, "hot_reload": true, "hot_users": false, "hot_users_anytls": true, "hot_users_tuic": false, "live_telemetry": true, "stats": true, "host_metrics": true, "logs": true, "user_connection_audit": true, "outbound_change": true, "create_raw": true, "acme_status": true},
 	}, 15*time.Second)
 	if err != nil {
 		return err

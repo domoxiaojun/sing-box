@@ -59,7 +59,7 @@ type Endpoint struct {
 
 func isManagedProtocol(p string) bool {
 	switch p {
-	case "anytls", "tuic", "vless", "vmess", "trojan", "hysteria2", "shadowsocks":
+	case "anytls", "tuic", "vless", "vmess", "trojan", "hysteria2", "hysteria", "shadowsocks", "naive", "shadowtls", "socks", "http", "mixed":
 		return true
 	}
 	return false
@@ -71,7 +71,7 @@ func isGrantableInbound(in M) bool {
 		return false
 	}
 	switch p {
-	case "anytls", "tuic", "hysteria2":
+	case "anytls", "tuic", "hysteria2", "hysteria", "naive":
 		return boolVal(mapVal(in["tls"])["enabled"])
 	case "shadowsocks":
 		method := strVal(in["method"])
@@ -79,6 +79,8 @@ func isGrantableInbound(in M) bool {
 			return strVal(in["password"]) != "" || len(sliceVal(in["users"])) > 0
 		}
 		return boolVal(in["managed"]) || len(sliceVal(in["users"])) > 0
+	case "shadowtls":
+		return intVal(in["version"]) == 3 || len(sliceVal(in["users"])) > 0
 	default:
 		return true
 	}
@@ -431,11 +433,15 @@ func configureStatisticsConfig(cfg M) error {
 			used[tag] = true
 		}
 		t := strVal(in["type"])
-		if t == "vmess" || t == "vless" || t == "trojan" || t == "shadowsocks" || t == "hysteria2" || t == "tuic" || t == "anytls" {
+		if isManagedProtocol(t) {
+			userField := "name"
+			if t == "naive" || t == "socks" || t == "http" || t == "mixed" {
+				userField = "username"
+			}
 			for n, ru := range sliceVal(in["users"]) {
 				u := mapVal(ru)
-				if strVal(u["name"]) == "" {
-					u["name"] = fmt.Sprintf("sbctl-local-%s-%d", strVal(in["tag"]), n+1)
+				if strVal(u[userField]) == "" {
+					u[userField] = fmt.Sprintf("sbctl-local-%s-%d", strVal(in["tag"]), n+1)
 				}
 			}
 		}
@@ -598,6 +604,8 @@ func (s *Supervisor) dispatchRPC(v M) (M, error) {
 		return s.rpcConfigView()
 	case "config_change":
 		return s.rpcConfigChange(strVal(v["request_id"]), mapVal(v["change"]))
+	case "outbound_change":
+		return s.rpcOutboundChange(strVal(v["request_id"]), mapVal(v["change"]))
 	case "restart":
 		return s.rpcRestart(strVal(v["request_id"]))
 	case "maintenance_receipt":
@@ -1116,7 +1124,7 @@ func (s *Supervisor) renderRequestLocked(r NodeRequest) ([]byte, error) {
 		var users []M
 		for _, rf := range sliceVal(in["users"]) {
 			m := mapVal(rf)
-			if strVal(m["name"]) == "sys_probe" {
+			if strVal(m["name"]) == "sys_probe" || strVal(m["username"]) == "sys_probe" {
 				continue
 			}
 			users = append(users, m)
@@ -1124,19 +1132,21 @@ func (s *Supervisor) renderRequestLocked(r NodeRequest) ([]byte, error) {
 		for _, c := range usersByTag[tag] {
 			for _, fixed := range users {
 				uuidConflict := (c.Protocol == "tuic" || c.Protocol == "vless" || c.Protocol == "vmess") && c.UUID != nil && strings.EqualFold(strVal(fixed["uuid"]), *c.UUID)
-				pwConflict := (c.Protocol == "anytls" || c.Protocol == "tuic" || c.Protocol == "trojan" || c.Protocol == "hysteria2" || c.Protocol == "shadowsocks") && c.Password != "" && strVal(fixed["password"]) == c.Password
+				pwConflict := (c.Protocol == "anytls" || c.Protocol == "tuic" || c.Protocol == "trojan" || c.Protocol == "hysteria2" || c.Protocol == "hysteria" || c.Protocol == "shadowsocks" || c.Protocol == "naive" || c.Protocol == "shadowtls" || c.Protocol == "socks" || c.Protocol == "http" || c.Protocol == "mixed") && c.Password != "" && (strVal(fixed["password"]) == c.Password || strVal(fixed["auth_str"]) == c.Password)
 				if uuidConflict || pwConflict {
 					return nil, rpcFail("CREDENTIAL_CONFLICT", "凭据与节点保留用户冲突")
 				}
 			}
-			u := M{"name": c.UserID}
+			u := M{}
 			switch c.Protocol {
 			case "tuic":
+				u["name"] = c.UserID
 				u["password"] = c.Password
 				if c.UUID != nil {
 					u["uuid"] = *c.UUID
 				}
 			case "vless":
+				u["name"] = c.UserID
 				if c.UUID != nil {
 					u["uuid"] = *c.UUID
 				}
@@ -1144,11 +1154,19 @@ func (s *Supervisor) renderRequestLocked(r NodeRequest) ([]byte, error) {
 					u["flow"] = ep.Flow
 				}
 			case "vmess":
+				u["name"] = c.UserID
 				if c.UUID != nil {
 					u["uuid"] = *c.UUID
 				}
 				u["alterId"] = 0
+			case "naive", "socks", "http", "mixed":
+				u["username"] = c.UserID
+				u["password"] = c.Password
+			case "hysteria":
+				u["name"] = c.UserID
+				u["auth_str"] = c.Password
 			default:
+				u["name"] = c.UserID
 				u["password"] = c.Password
 			}
 			users = append(users, u)
@@ -1336,6 +1354,52 @@ func (s *Supervisor) rpcProtocolChange(requestID string, change M) (M, error) {
 
 	var retirementEvidence M
 	switch action {
+	case "create_raw":
+		rawIn := mapVal(change["raw_inbound"])
+		if len(rawIn) == 0 {
+			return nil, rpcFail("INVALID_REQUEST", "缺少 raw_inbound 协议配置对象")
+		}
+		if findInboundByTag(cfg, tag) != nil {
+			return nil, rpcFail("TAG_CONFLICT", "入口标签已存在")
+		}
+		for _, item := range disInbounds {
+			if strVal(item["tag"]) == tag {
+				return nil, rpcFail("TAG_CONFLICT", "入口标签已用于停用的协议")
+			}
+		}
+		cloned, err := decodeObject(canonicalBytes(rawIn))
+		if err != nil {
+			return nil, rpcFail("INVALID_REQUEST", "raw_inbound 配置对象无效")
+		}
+		cloned["tag"] = tag
+		port := int(intVal(cloned["listen_port"]))
+		if port < 1 || port > 65535 {
+			return nil, rpcFail("INVALID_REQUEST", "入站监听端口无效")
+		}
+		for _, raw := range sliceVal(cfg["inbounds"]) {
+			if int(intVal(mapVal(raw)["listen_port"])) == port {
+				return nil, rpcFail("PORT_CONFLICT", "入口端口已经使用")
+			}
+		}
+		if strVal(cloned["listen"]) == "" {
+			cloned["listen"] = "::"
+		}
+		if sn := strVal(change["server_name"]); sn != "" && cloned["tls"] != nil {
+			mapVal(cloned["tls"])["server_name"] = sn
+		}
+		inboundID := randomID("inb")
+		disIDs[tag] = inboundID
+		p := strVal(cloned["type"])
+		if pub := strVal(change["subscription_host"]); pub != "" && isGrantableInbound(cloned) {
+			sn := strVal(change["server_name"])
+			ep := Endpoint{Protocol: p, Tag: tag, Server: pub, Port: port, SNI: sn, InboundID: inboundID}
+			populateEndpointFromInbound(&ep, cloned, sn != "")
+			eps = append(eps, ep)
+		}
+		cfg["inbounds"] = append(sliceVal(cfg["inbounds"]), cloned)
+		tplClone, _ := decodeObject(canonicalBytes(cloned))
+		tpl["inbounds"] = append(sliceVal(tpl["inbounds"]), tplClone)
+
 	case "create":
 		src, err := protocolSource(cfg, disInbounds, change)
 		if err != nil {
@@ -1723,6 +1787,102 @@ func (s *Supervisor) rpcConfigChange(requestID string, change M) (M, error) {
 	return res, nil
 }
 
+func (s *Supervisor) rpcOutboundChange(requestID string, change M) (M, error) {
+	inputHash := digestValue(change)
+	if saved, ok := s.state.MaintenanceReceipts[requestID]; ok {
+		if saved.InputHash != inputHash {
+			return nil, rpcFail("REQUEST_CONFLICT", "出站修改回执冲突")
+		}
+		return saved.Result, nil
+	}
+	action := strVal(change["action"])
+	tag := strVal(change["tag"])
+	if (action != "upsert" && action != "delete") || tag == "" {
+		return nil, rpcFail("INVALID_REQUEST", "出站操作或标签无效")
+	}
+	if action == "delete" && (tag == "direct" || tag == "block") {
+		return nil, rpcFail("INVALID_REQUEST", "系统内置出站 direct / block 不可删除")
+	}
+	_, cfg, err := s.readDiskConfig()
+	if err != nil {
+		return nil, err
+	}
+	if strVal(buildConfigView(s.nodeID(), cfg)["hash"]) != strVal(change["base_hash"]) {
+		return nil, rpcFail("CONFIG_CHANGED", "配置已变化，请重新读取后操作")
+	}
+	tplBytes, err := os.ReadFile(s.templatePath())
+	if err != nil {
+		return nil, rpcFail("TEMPLATE_MISMATCH", "读取节点模板失败")
+	}
+	tpl, err := decodeObject(tplBytes)
+	if err != nil {
+		return nil, rpcFail("TEMPLATE_INVALID", "节点模板无效")
+	}
+	switch action {
+	case "delete":
+		removed := false
+		for _, doc := range []M{cfg, tpl} {
+			var kept []any
+			for _, raw := range sliceVal(doc["outbounds"]) {
+				if strVal(mapVal(raw)["tag"]) == tag {
+					removed = true
+					continue
+				}
+				kept = append(kept, raw)
+			}
+			doc["outbounds"] = kept
+		}
+		if !removed {
+			return nil, rpcFail("NOT_FOUND", "出站不存在: "+tag)
+		}
+	case "upsert":
+		rawOb := mapVal(change["outbound"])
+		if len(rawOb) == 0 || strVal(rawOb["type"]) == "" {
+			return nil, rpcFail("INVALID_REQUEST", "出站配置对象缺少 type")
+		}
+		for _, doc := range []M{cfg, tpl} {
+			cloned, _ := decodeObject(canonicalBytes(rawOb))
+			cloned["tag"] = tag
+			items := sliceVal(doc["outbounds"])
+			replaced := false
+			for i, raw := range items {
+				if strVal(mapVal(raw)["tag"]) == tag {
+					items[i] = cloned
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				items = append(items, cloned)
+			}
+			doc["outbounds"] = items
+		}
+	}
+	newCfgBytes := append(canonicalBytes(cfg), '\n')
+	newTplBytes := append(canonicalBytes(tpl), '\n')
+	if err := s.beginChange(newCfgBytes, newTplBytes); err != nil {
+		return nil, err
+	}
+	if err := s.applyNewConfigBytes(newCfgBytes); err != nil {
+		return nil, err
+	}
+	if err := atomicWriteFile(s.templatePath(), newTplBytes, 0600); err != nil {
+		return nil, rpcFail("IO_ERROR", err.Error())
+	}
+	s.state.TemplateHash = sha256Hex(newTplBytes)
+	s.recordControlledLocked(cfg)
+	res := s.maintenanceResultLocked(cfg, sha256Hex(newCfgBytes))
+	if s.state.MaintenanceReceipts == nil {
+		s.state.MaintenanceReceipts = map[string]MaintenanceReceipt{}
+	}
+	s.state.MaintenanceReceipts[requestID] = MaintenanceReceipt{InputHash: inputHash, Result: res}
+	s.pruneMaintenanceReceiptsLocked()
+	if err := s.saveStateLocked(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 func (s *Supervisor) rpcRestart(requestID string) (M, error) {
 	inputHash := digestValue(nil)
 	if saved, ok := s.state.MaintenanceReceipts[requestID]; ok {
@@ -1958,7 +2118,11 @@ func projectExternalConfig(currentEps []Endpoint, cfg M) ([]Endpoint, M, error) 
 		populateEndpointFromInbound(e, in, false)
 		var kept []any
 		for _, ru := range sliceVal(in["users"]) {
-			name := strVal(mapVal(ru)["name"])
+			um := mapVal(ru)
+			name := strVal(um["name"])
+			if name == "" {
+				name = strVal(um["username"])
+			}
 			if !strings.HasPrefix(name, "usr_") && name != "sys_probe" {
 				kept = append(kept, ru)
 			}
@@ -1976,6 +2140,11 @@ func (s *Supervisor) rpcHostMetrics() (M, error) {
 	out, err := decodeObject(canonicalBytes(sample))
 	if err != nil {
 		return nil, rpcFail("METRICS_FAILED", "序列化主机资源指标失败: "+err.Error())
+	}
+	if _, cfg, cfgErr := s.readDiskConfig(); cfgErr == nil {
+		if acme := collectACMEStatus(cfg); len(acme) > 0 {
+			out["acme_status"] = acme
+		}
 	}
 	return out, nil
 }

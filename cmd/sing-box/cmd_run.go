@@ -190,8 +190,12 @@ func run() error {
 		sup, supErr := sbctlagent.NewSupervisor(sbctlagent.SupervisorConfig{
 			ControlURL:       controlURL,
 			NodeID:           os.Getenv("SBCTL_NODE_ID"),
+			NodeName:         os.Getenv("SBCTL_NODE_NAME"),
+			NodeRegion:       os.Getenv("SBCTL_NODE_REGION"),
+			PublicHost:       os.Getenv("SBCTL_PUBLIC_HOST"),
 			AgentToken:       os.Getenv("SBCTL_AGENT_TOKEN"),
 			RegistrationCode: os.Getenv("SBCTL_REGISTRATION_CODE"),
+			JoinToken:        os.Getenv("SBCTL_JOIN_TOKEN"),
 			StateDir:         os.Getenv("SBCTL_STATE_DIR"),
 			TrafficInterface: os.Getenv("SBCTL_TRAFFIC_INTERFACE"),
 			ConfigPath:       configPaths[0],

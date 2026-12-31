@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -253,5 +254,82 @@ func TestSupervisorHotUsersRollbackAndSeamlessLedger(t *testing.T) {
 	}
 	if delay > 2*time.Second {
 		t.Fatalf("expected fast live interval when live_subscribers>0, got %v", delay)
+	}
+
+	// 7. Rolling binary upgrade: different/empty EngineBuildID must NOT stall authorization submit.
+	sup.buildID = strings.Repeat("d", 64)
+	reqAfterUpgrade := NodeRequest{
+		SchemaVersion: 1,
+		NodeID:        "node_hk",
+		RequestID:     "req_hot002",
+		NodeRevision:  2,
+		TemplateHash:  strVal(cfgRes["template_hash"]),
+		EngineBuildID: buildID, // stale build ID from before container upgrade
+		Users: []Credential{{
+			UserID:       "usr_alice",
+			Protocol:     "anytls",
+			CredentialID: "cred_alice1",
+			Generation:   1,
+			Password:     "alice_secret_password_123",
+			InboundID:    eps[0].InboundID,
+		}},
+		Revoked: []string{},
+	}
+	upMap, _ := decodeObject(canonicalBytes(reqAfterUpgrade))
+	delete(upMap, "payload_hash")
+	reqAfterUpgrade.PayloadHash = digestValue(upMap)
+	subRes2, err := sup.HandleRPC(M{"action": "submit", "request": reqAfterUpgrade})
+	if err != nil || strVal(mapVal(subRes2["latest"])["state"]) != "verified" {
+		t.Fatalf("expected submit to succeed across image upgrade without rebind, err=%v res=%+v", err, subRes2)
+	}
+}
+
+func TestSupervisorClusterJoinWithoutNodeID(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"outbounds":[{"type":"direct","tag":"direct"}]}`), 0640); err != nil {
+		t.Fatal(err)
+	}
+	var joinedPayload M
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/agent/join":
+			_ = json.NewDecoder(r.Body).Decode(&joinedPayload)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(M{"node_id": "auto_node_9f2a", "agent_token": "tok-joined-123456"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	sup, err := NewSupervisor(SupervisorConfig{
+		ControlURL: srv.URL,
+		JoinToken:  strings.Repeat("j", 40),
+		NodeName:   "Tokyo Edge",
+		NodeRegion: "jp",
+		StateDir:   filepath.Join(dir, "state"),
+		ConfigPath: cfgPath,
+		Version:    "1.14.4-sbctl.12",
+		BuildID:    strings.Repeat("e", 64),
+		Factory: func(raw []byte) (BoxInstance, context.CancelFunc, error) {
+			return &fakeBox{inMgr: &fakeInboundMgr{items: map[string]adapter.Inbound{}}}, func() {}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor with JoinToken only failed: %v", err)
+	}
+	if err := sup.ensureRegistered(context.Background()); err != nil {
+		t.Fatalf("ensureRegistered via join failed: %v", err)
+	}
+	if sup.nodeID() != "auto_node_9f2a" || sup.token() != "tok-joined-123456" {
+		t.Fatalf("unexpected assigned identity after join: id=%q tok=%q", sup.nodeID(), sup.token())
+	}
+	if strVal(joinedPayload["join_token"]) != strings.Repeat("j", 40) || strVal(joinedPayload["region"]) != "jp" {
+		t.Fatalf("unexpected join payload sent to controller: %+v", joinedPayload)
+	}
+	credRaw, err := os.ReadFile(sup.agentCredPath())
+	if err != nil || !strings.Contains(string(credRaw), "auto_node_9f2a") {
+		t.Fatalf("expected persisted agent.json with assigned node_id, err=%v raw=%s", err, string(credRaw))
 	}
 }

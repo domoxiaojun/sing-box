@@ -38,8 +38,12 @@ type SupervisorConfig struct {
 	TrafficInterface string
 	ControlURL       string
 	NodeID           string
+	NodeName         string
+	NodeRegion       string
+	PublicHost       string
 	AgentToken       string
 	RegistrationCode string
+	JoinToken        string
 	StateDir         string
 	ConfigPath       string
 	Version          string
@@ -96,9 +100,10 @@ type Supervisor struct {
 	startedAt  string
 	epoch      string
 
-	registerMu sync.Mutex
-	credMu     sync.RWMutex
-	agentToken string
+	registerMu     sync.Mutex
+	credMu         sync.RWMutex
+	assignedNodeID string
+	agentToken     string
 }
 
 func computeExecutableHash() string {
@@ -181,10 +186,19 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 	if s.cfg.NodeID == "" {
 		s.cfg.NodeID = s.state.NodeID
 	}
+	if s.cfg.NodeID == "" && strings.TrimSpace(s.cfg.JoinToken) != "" {
+		s.cfg.NodeID = sanitizeHostnameNodeID(s.containerLabel())
+	}
 	if !identityRE.MatchString(s.cfg.NodeID) || (s.state.NodeID != "" && s.state.NodeID != s.cfg.NodeID) {
 		return nil, errors.New("invalid node ID or state belongs to another node")
 	}
-	ledger, err := OpenLedger(cfg.StateDir, s.cfg.NodeID)
+	s.assignedNodeID = s.cfg.NodeID
+	ledgerNodeID := s.assignedNodeID
+	if s.agentToken == "" && strings.TrimSpace(s.cfg.JoinToken) != "" && s.state.NodeID == "" {
+		// Defer ledger identity binding until /api/v1/agent/join returns the final unique node_id.
+		ledgerNodeID = ""
+	}
+	ledger, err := OpenLedger(cfg.StateDir, ledgerNodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -196,11 +210,43 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 	return s, nil
 }
 
+func sanitizeHostnameNodeID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	prevSep := false
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevSep = false
+		case r == '-' || r == '_' || r == '.' || r == ' ':
+			if b.Len() > 0 && !prevSep {
+				b.WriteByte('_')
+				prevSep = true
+			}
+		}
+		if b.Len() >= 36 {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), "_-")
+	if len(out) < 2 || !identityRE.MatchString(out) {
+		return "node"
+	}
+	return out
+}
+
 func (s *Supervisor) statePath() string     { return filepath.Join(s.stateDir, "state.json") }
 func (s *Supervisor) templatePath() string  { return filepath.Join(s.stateDir, "template.json") }
 func (s *Supervisor) agentCredPath() string { return filepath.Join(s.stateDir, "agent.json") }
 
 func (s *Supervisor) nodeID() string {
+	s.credMu.RLock()
+	id := s.assignedNodeID
+	s.credMu.RUnlock()
+	if id != "" {
+		return id
+	}
 	return s.cfg.NodeID
 }
 
@@ -623,19 +669,41 @@ func (s *Supervisor) ensureRegistered(ctx context.Context) error {
 	if s.token() != "" {
 		return nil
 	}
-	if s.cfg.RegistrationCode == "" || s.nodeID() == "" {
-		return errors.New("missing SBCTL_AGENT_TOKEN or (SBCTL_NODE_ID + SBCTL_REGISTRATION_CODE)")
+	joinTok := strings.TrimSpace(s.cfg.JoinToken)
+	if s.cfg.RegistrationCode == "" && joinTok == "" {
+		return errors.New("missing SBCTL_AGENT_TOKEN, SBCTL_JOIN_TOKEN, or (SBCTL_NODE_ID + SBCTL_REGISTRATION_CODE)")
 	}
 	var rnd [16]byte
 	_, _ = rand.Read(rnd[:])
 	pubKey := "sbctl-singbox-" + hex.EncodeToString(rnd[:])
-	resp, err := s.requestJSON(ctx, http.MethodPost, "/api/v1/agent/register", "", M{
-		"node_id":           s.nodeID(),
-		"registration_code": s.cfg.RegistrationCode,
-		"public_key":        pubKey,
-		"version":           s.version,
-		"capabilities":      M{"embedded": true, "hot_reload": true, "hot_users": false, "hot_users_anytls": true, "hot_users_tuic": false, "live_telemetry": true, "stats": true, "host_metrics": true, "logs": true, "user_connection_audit": true, "outbound_change": true, "create_raw": true, "acme_status": true},
-	}, 15*time.Second)
+	caps := M{"embedded": true, "hot_reload": true, "hot_users": false, "hot_users_anytls": true, "hot_users_tuic": false, "live_telemetry": true, "stats": true, "host_metrics": true, "logs": true, "user_connection_audit": true, "outbound_change": true, "create_raw": true, "acme_status": true}
+
+	var resp M
+	var err error
+	if s.cfg.RegistrationCode != "" && s.nodeID() != "" {
+		resp, err = s.requestJSON(ctx, http.MethodPost, "/api/v1/agent/register", "", M{
+			"node_id":           s.nodeID(),
+			"registration_code": s.cfg.RegistrationCode,
+			"public_key":        pubKey,
+			"version":           s.version,
+			"capabilities":      caps,
+		}, 15*time.Second)
+	} else {
+		hostname, _ := os.Hostname()
+		payload := M{
+			"join_token":      joinTok,
+			"node_id":         s.nodeID(),
+			"name":            strings.TrimSpace(s.cfg.NodeName),
+			"hostname":        strings.TrimSpace(hostname),
+			"region":          strings.TrimSpace(s.cfg.NodeRegion),
+			"public_host":     strings.TrimSpace(s.cfg.PublicHost),
+			"public_key":      pubKey,
+			"version":         s.version,
+			"engine_build_id": s.buildID,
+			"capabilities":    caps,
+		}
+		resp, err = s.requestJSON(ctx, http.MethodPost, "/api/v1/agent/join", "", payload, 15*time.Second)
+	}
 	if err != nil {
 		return err
 	}
@@ -643,14 +711,22 @@ func (s *Supervisor) ensureRegistered(ctx context.Context) error {
 	if tok == "" {
 		return errors.New("controller returned empty agent_token")
 	}
+	assignedID := strVal(resp["node_id"])
+	if assignedID == "" {
+		assignedID = s.nodeID()
+	}
+	if bindErr := s.ledger.BindNodeID(assignedID); bindErr != nil {
+		return bindErr
+	}
 	if err := atomicWriteFile(s.agentCredPath(), canonicalBytes(agentCredDisk{
-		NodeID:     s.nodeID(),
+		NodeID:     assignedID,
 		ControlURL: s.cfg.ControlURL,
 		AgentToken: tok,
 	}), 0600); err != nil {
 		return err
 	}
 	s.credMu.Lock()
+	s.assignedNodeID = assignedID
 	s.agentToken = tok
 	s.credMu.Unlock()
 	return nil

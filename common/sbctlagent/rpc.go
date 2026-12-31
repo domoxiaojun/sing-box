@@ -980,8 +980,11 @@ func (s *Supervisor) rpcSubmit(rawReq any) (M, error) {
 	if err := r.VerifyHash(); err != nil {
 		return nil, err
 	}
-	if r.NodeID != s.nodeID() || r.TemplateHash != s.state.TemplateHash || (r.EngineBuildID != "" && r.EngineBuildID != s.buildID) {
-		return nil, rpcFail("NODE_BINDING", "节点、模板或内核构建不匹配")
+	// Rolling image upgrades change the embedded binary hash (s.buildID).
+	// Authenticate authorization requests by node identity + template hash so
+	// upgrading the container image never stalls user grant reconciliation.
+	if r.NodeID != s.nodeID() || r.TemplateHash != s.state.TemplateHash {
+		return nil, rpcFail("NODE_BINDING", "节点身份或配置模板不匹配")
 	}
 	if s.observedExternalChangeLocked() {
 		return nil, rpcFail("CONFIG_SYNC_PENDING", "节点配置已被外部修改，等待主控同步后再执行授权")

@@ -790,7 +790,7 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 	if err := configureStatisticsConfig(cfg); err != nil {
 		return nil, err
 	}
-	afterBytes := append(canonicalBytes(cfg), '\n')
+	afterBytes := prettyJSONBytes(cfg)
 	tplObj, _ := decodeObject(afterBytes)
 	for _, rv := range sliceVal(tplObj["inbounds"]) {
 		in := mapVal(rv)
@@ -1182,7 +1182,7 @@ func (s *Supervisor) renderRequestLocked(r NodeRequest) ([]byte, error) {
 	if err := configureStatisticsConfig(t); err != nil {
 		return nil, err
 	}
-	return append(canonicalBytes(t), '\n'), nil
+	return prettyJSONBytes(t), nil
 }
 
 func findInboundByTag(cfg M, tag string) M {
@@ -1622,7 +1622,7 @@ func (s *Supervisor) rpcProtocolChange(requestID string, change M) (M, error) {
 	if err := configureStatisticsConfig(tpl); err != nil {
 		return nil, err
 	}
-	newCfgBytes := append(canonicalBytes(cfg), '\n')
+	newCfgBytes := prettyJSONBytes(cfg)
 	newTplBytes := append(canonicalBytes(tpl), '\n')
 	if err := s.beginChange(newCfgBytes, newTplBytes); err != nil {
 		return nil, err
@@ -1762,7 +1762,7 @@ func (s *Supervisor) rpcConfigChange(requestID string, change M) (M, error) {
 			doc[section] = cloned
 		}
 	}
-	newCfgBytes := append(canonicalBytes(cfg), '\n')
+	newCfgBytes := prettyJSONBytes(cfg)
 	newTplBytes := append(canonicalBytes(tpl), '\n')
 	if err := s.beginChange(newCfgBytes, newTplBytes); err != nil {
 		return nil, err
@@ -1858,7 +1858,7 @@ func (s *Supervisor) rpcOutboundChange(requestID string, change M) (M, error) {
 			doc["outbounds"] = items
 		}
 	}
-	newCfgBytes := append(canonicalBytes(cfg), '\n')
+	newCfgBytes := prettyJSONBytes(cfg)
 	newTplBytes := append(canonicalBytes(tpl), '\n')
 	if err := s.beginChange(newCfgBytes, newTplBytes); err != nil {
 		return nil, err

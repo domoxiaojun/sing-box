@@ -44,6 +44,17 @@ func canonicalBytes(v any) []byte {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }
 
+// prettyJSONBytes renders a deterministic, human-readable 2-space indented JSON
+// document with a single trailing newline for writing config.json to disk.
+func prettyJSONBytes(v any) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+	return buf.Bytes()
+}
+
 func digestValue(v any) string { return sha256Hex(canonicalBytes(v)) }
 
 func decodeObject(b []byte) (M, error) {

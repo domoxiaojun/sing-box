@@ -417,6 +417,17 @@ func (s *Supervisor) reloadInProcessLocked(newRaw []byte) error {
 	return nil
 }
 
+func (s *Supervisor) preserveOriginalConfigOnce(disk []byte) {
+	if s == nil || s.stateDir == "" || len(disk) == 0 {
+		return
+	}
+	origPath := filepath.Join(s.stateDir, "config.json.orig")
+	if _, err := os.Stat(origPath); err == nil {
+		return
+	}
+	_ = atomicWriteFile(origPath, disk, 0600)
+}
+
 // Pre-stage the file before disturbing live traffic, then commit it after
 // activation. On a commit error restore the last running configuration.
 func (s *Supervisor) activateConfig(raw []byte, activate func() error) error {
@@ -424,6 +435,7 @@ func (s *Supervisor) activateConfig(raw []byte, activate func() error) error {
 	if err != nil {
 		return rpcFail("IO_ERROR", err.Error())
 	}
+	s.preserveOriginalConfigOnce(disk)
 	staged, err := stageFile(s.configPath, raw, 0640)
 	if err != nil {
 		return rpcFail("IO_ERROR", err.Error())

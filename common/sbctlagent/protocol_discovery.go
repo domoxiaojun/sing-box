@@ -32,7 +32,7 @@ func (s *Supervisor) discoverEndpoints(raw []byte, cfg, discovery M) error {
 			continue
 		}
 		in := findInboundByTag(cfg, tag)
-		if !isGrantableInbound(in) || digestValue(in) != digestValue(findInboundByTag(tpl, tag)) {
+		if !isAutoAdoptProtocol(strVal(in["type"])) || !isGrantableInbound(in) || digestValue(in) != digestValue(findInboundByTag(tpl, tag)) {
 			continue
 		}
 		for _, u := range sliceVal(in["users"]) {

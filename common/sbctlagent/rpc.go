@@ -2,8 +2,10 @@ package sbctlagent
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/netip"
@@ -63,6 +65,117 @@ func isManagedProtocol(p string) bool {
 		return true
 	}
 	return false
+}
+
+// isAutoAdoptProtocol restricts automatic adoption / discovery to the 7 core
+// subscription protocols validated by the sbctl controller so local socks/http/
+// mixed relays or unsupported shadowtls/naive/hysteria inbounds never break node adoption.
+func isAutoAdoptProtocol(p string) bool {
+	switch p {
+	case "anytls", "tuic", "vless", "vmess", "trojan", "hysteria2", "shadowsocks":
+		return true
+	}
+	return false
+}
+
+func isValidSNIDomain(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > 253 || !strings.Contains(s, ".") {
+		return false
+	}
+	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.HasPrefix(s, "-") || strings.HasSuffix(s, "-") || strings.Contains(s, "..") {
+		return false
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func inlinePEMBytes(v any) []byte {
+	switch raw := v.(type) {
+	case string:
+		if s := strings.TrimSpace(raw); s != "" {
+			return []byte(s)
+		}
+	case []string:
+		if len(raw) > 0 {
+			return []byte(strings.Join(raw, "\n"))
+		}
+	case []any:
+		lines := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if s, ok := item.(string); ok {
+				lines = append(lines, s)
+			}
+		}
+		if len(lines) > 0 {
+			return []byte(strings.Join(lines, "\n"))
+		}
+	}
+	return nil
+}
+
+func extractCertDNSName(tlsObj M) string {
+	var rawPEM []byte
+	if certPath := strings.TrimSpace(strVal(tlsObj["certificate_path"])); certPath != "" {
+		if b, err := os.ReadFile(certPath); err == nil {
+			rawPEM = b
+		}
+	}
+	if len(rawPEM) == 0 {
+		rawPEM = inlinePEMBytes(tlsObj["certificate"])
+	}
+	for len(rawPEM) > 0 {
+		block, rest := pem.Decode(rawPEM)
+		if block == nil {
+			break
+		}
+		rawPEM = rest
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || cert.IsCA {
+			continue
+		}
+		// Inspect only the first non-CA leaf certificate so intermediate CAs (e.g. R10/E5)
+		// in a fullchain.pem can never leak into SNI when the leaf is a wildcard cert.
+		for _, dns := range cert.DNSNames {
+			dns = strings.TrimSpace(dns)
+			if strings.HasPrefix(dns, "*.") {
+				continue
+			}
+			if isValidSNIDomain(dns) {
+				return dns
+			}
+		}
+		if cn := strings.TrimSpace(cert.Subject.CommonName); !strings.HasPrefix(cn, "*.") && isValidSNIDomain(cn) {
+			return cn
+		}
+		break
+	}
+	return ""
+}
+
+func extractTLSFallbackHost(tlsObj M) string {
+	if len(tlsObj) == 0 || boolVal(mapVal(tlsObj["reality"])["enabled"]) {
+		return ""
+	}
+	if s := strings.TrimSpace(strVal(tlsObj["server_name"])); isValidSNIDomain(s) {
+		return s
+	}
+	if acmeObj := mapVal(tlsObj["acme"]); len(acmeObj) > 0 {
+		if s := firstStringValue(acmeObj["domain"]); isValidSNIDomain(s) {
+			return s
+		}
+	}
+	return extractCertDNSName(tlsObj)
 }
 
 func isGrantableInbound(in M) bool {
@@ -140,9 +253,20 @@ func populateEndpointFromInbound(ep *Endpoint, in M, preferCurrentSNI bool) {
 	} else {
 		ep.TLS = &tlsEnabled
 	}
-	inSNI := strVal(tlsObj["server_name"])
+	inSNI := strings.TrimSpace(strVal(tlsObj["server_name"]))
+	if !isValidSNIDomain(inSNI) {
+		inSNI = ""
+	}
 	if inSNI == "" {
-		inSNI = strVal(mapVal(mapVal(tlsObj["reality"])["handshake"])["server"])
+		if s := strings.TrimSpace(strVal(mapVal(mapVal(tlsObj["reality"])["handshake"])["server"])); isValidSNIDomain(s) {
+			inSNI = s
+		}
+	}
+	if inSNI == "" {
+		inSNI = extractTLSFallbackHost(tlsObj)
+	}
+	if !isValidSNIDomain(ep.SNI) {
+		ep.SNI = ""
 	}
 	if !preferCurrentSNI && inSNI != "" {
 		ep.SNI = inSNI
@@ -150,7 +274,7 @@ func populateEndpointFromInbound(ep *Endpoint, in M, preferCurrentSNI bool) {
 	if ep.SNI == "" && inSNI != "" {
 		ep.SNI = inSNI
 	}
-	if ep.SNI == "" && tlsEnabled {
+	if ep.SNI == "" && tlsEnabled && isValidSNIDomain(ep.Server) {
 		ep.SNI = ep.Server
 	}
 	if !tlsEnabled && p != "anytls" && p != "tuic" {
@@ -400,14 +524,44 @@ func normalizeEndpoints(eps []Endpoint) []Endpoint {
 	out := make([]Endpoint, len(eps))
 	copy(out, eps)
 	for i := range out {
-		if out[i].InboundID == "" {
+		if out[i].InboundID == "" && out[i].Tag != "" {
 			out[i].InboundID = legacyInboundID(out[i].Protocol, out[i].Tag)
 		}
-		if len(out[i].ALPN) == 0 && (out[i].Protocol == "tuic" || out[i].Protocol == "anytls") {
+		if !isValidSNIDomain(out[i].SNI) {
+			out[i].SNI = ""
+		}
+		if len(out[i].ALPN) == 0 && out[i].Protocol == "tuic" {
 			out[i].ALPN = []string{"h3"}
 		}
 	}
 	return out
+}
+
+// computeInboundTags returns deterministic non-empty tags for each inbound in
+// the exact same way configureStatisticsConfig assigns missing tags on disk.
+func computeInboundTags(inbounds []any) []string {
+	used := map[string]bool{}
+	tags := make([]string, len(inbounds))
+	for i, raw := range inbounds {
+		tag := strVal(mapVal(raw)["tag"])
+		if tag != "" {
+			used[tag] = true
+			tags[i] = tag
+		}
+	}
+	for idx, raw := range inbounds {
+		if tags[idx] != "" {
+			continue
+		}
+		in := mapVal(raw)
+		tag := fmt.Sprintf("sbctl-in-%s-%d", strVal(in["type"]), intVal(in["listen_port"]))
+		if used[tag] {
+			tag += fmt.Sprintf("-%d", idx+1)
+		}
+		tags[idx] = tag
+		used[tag] = true
+	}
+	return tags
 }
 
 func configureStatisticsConfig(cfg M) error {
@@ -631,23 +785,42 @@ func (s *Supervisor) rpcInspect(host, serverName string) (M, error) {
 	bound := s.state.NodeID != "" && s.state.TemplateHash != ""
 	primary := map[string]Endpoint{}
 	for _, ep := range s.state.Endpoints {
+		if ep.Tag == "" || !validStatTag(ep.Tag) || !isAutoAdoptProtocol(ep.Protocol) {
+			continue
+		}
 		primary[ep.Tag] = ep
 	}
+	// Self-heal polluted state from older releases where empty tags or unsupported
+	// protocols left no valid managed bindings: rescan the current config cleanly.
+	if bound && len(primary) == 0 {
+		bound = false
+	}
+	inbounds := sliceVal(cfg["inbounds"])
+	resolvedTags := computeInboundTags(inbounds)
 	var eps []Endpoint
 	managed, unmanaged := 0, 0
-	for _, rv := range sliceVal(cfg["inbounds"]) {
+	for idx, rv := range inbounds {
 		in := mapVal(rv)
 		p := strVal(in["type"])
-		tag := strVal(in["tag"])
+		tag := resolvedTags[idx]
+		if tag == "" || !validStatTag(tag) {
+			continue
+		}
 		if bound {
 			if _, ok := primary[tag]; !ok {
 				continue
 			}
+		} else if !isAutoAdoptProtocol(p) {
+			continue
 		}
 		if !isGrantableInbound(in) {
 			continue
 		}
-		if !bound && host == "" {
+		epHost := host
+		if epHost == "" {
+			epHost = extractTLSFallbackHost(mapVal(in["tls"]))
+		}
+		if !bound && epHost == "" {
 			for _, ru := range sliceVal(in["users"]) {
 				if strings.HasPrefix(strVal(mapVal(ru)["name"]), "usr_") {
 					managed++
@@ -656,7 +829,7 @@ func (s *Supervisor) rpcInspect(host, serverName string) (M, error) {
 			continue
 		}
 		ep := Endpoint{
-			Protocol: p, Tag: tag, Server: host,
+			Protocol: p, Tag: tag, Server: epHost,
 			Port: int(intVal(in["listen_port"])),
 		}
 		if old, ok := primary[tag]; ok {
@@ -664,17 +837,17 @@ func (s *Supervisor) rpcInspect(host, serverName string) (M, error) {
 			if ep.Server == "" {
 				ep.Server = old.Server
 			}
-			if old.SNI != "" {
+			if isValidSNIDomain(old.SNI) {
 				ep.SNI = old.SNI
 			}
 		}
 		if ep.InboundID == "" {
 			ep.InboundID = legacyInboundID(ep.Protocol, ep.Tag)
 		}
-		if serverName != "" {
+		if isValidSNIDomain(serverName) {
 			ep.SNI = serverName
 		}
-		populateEndpointFromInbound(&ep, in, serverName != "")
+		populateEndpointFromInbound(&ep, in, isValidSNIDomain(serverName))
 		eps = append(eps, ep)
 		for _, ru := range sliceVal(in["users"]) {
 			name := strVal(mapVal(ru)["name"])
@@ -732,10 +905,9 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 	}
 	var eps []Endpoint
 	_ = json.Unmarshal(canonicalBytes(inspection["endpoints"]), &eps)
+	// Re-inspect using the exact same public_host as the original inspection so
+	// per-inbound TLS server_name / ACME domain fallbacks produce an identical observation_hash.
 	host := strVal(inspection["public_host"])
-	if host == "" && len(eps) > 0 {
-		host = eps[0].Server
-	}
 	actual, err := s.rpcInspect(host, strVal(inspection["server_name"]))
 	if err != nil {
 		return nil, err
@@ -764,6 +936,36 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 	if err != nil {
 		return nil, err
 	}
+	if err := configureStatisticsConfig(cfg); err != nil {
+		return nil, err
+	}
+	// Resolve any missing endpoint tags against the deterministic tags written
+	// by configureStatisticsConfig and drop unsupported protocols so state.json
+	// never stores empty tags or non-controller protocols.
+	cleanEps := make([]Endpoint, 0, len(eps))
+	usedEpTags := map[string]bool{}
+	for _, ep := range eps {
+		if !isAutoAdoptProtocol(ep.Protocol) {
+			continue
+		}
+		if ep.Tag == "" {
+			for _, rv := range sliceVal(cfg["inbounds"]) {
+				in := mapVal(rv)
+				cand := strVal(in["tag"])
+				if strVal(in["type"]) == ep.Protocol && int(intVal(in["listen_port"])) == ep.Port && cand != "" && !usedEpTags[cand] {
+					ep.Tag = cand
+					ep.InboundID = legacyInboundID(ep.Protocol, ep.Tag)
+					break
+				}
+			}
+		}
+		if ep.Tag == "" || !validStatTag(ep.Tag) || usedEpTags[ep.Tag] {
+			continue
+		}
+		usedEpTags[ep.Tag] = true
+		cleanEps = append(cleanEps, ep)
+	}
+	eps = normalizeEndpoints(cleanEps)
 	boundTag := map[string]bool{}
 	for _, ep := range eps {
 		boundTag[ep.Tag] = true
@@ -786,9 +988,6 @@ func (s *Supervisor) rpcConfigure(id, requestID string, inspection M) (M, error)
 			}
 			in["users"] = preserved
 		}
-	}
-	if err := configureStatisticsConfig(cfg); err != nil {
-		return nil, err
 	}
 	afterBytes := prettyJSONBytes(cfg)
 	tplObj, _ := decodeObject(afterBytes)
